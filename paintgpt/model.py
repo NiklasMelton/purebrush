@@ -50,8 +50,54 @@ class PaintGPTConfig:
     d_ff: int = 2048
     text_dim: int = 1152
     img_dim: int = 1152
-    img_patches: int = 256   # 16x16 SigLIP 2 spatial grid
+    img_patches: int = 256   # 16x16 or 27x27 (729) SigLIP 2 spatial grid
+    use_pixel_fpn: bool = False  # Trainable multi-scale pixel Conv/FPN fused into the spatial grid
     dropout: float = 0.05
+
+
+class ResConvBlock(nn.Module):
+    def __init__(self, ch):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.GroupNorm(16, ch),
+            nn.SiLU(),
+            nn.Conv2d(ch, ch, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(16, ch),
+            nn.SiLU(),
+            nn.Conv2d(ch, ch, kernel_size=3, padding=1, bias=False),
+        )
+
+    def forward(self, x):
+        return x + self.net(x)
+
+
+class PixelFPNStem(nn.Module):
+    """
+    Lightweight trainable multi-scale RGB Conv/FPN stem:
+      384x384 -> 192 -> 96 -> 48 (256ch) -> 24 (384ch), fused onto the exact (grid x grid)
+      spatial token lattice to supply pixel-accurate edge/color cues alongside frozen SigLIP 2.
+    """
+
+    def __init__(self, d_model=768, grid=27):
+        super().__init__()
+        self.grid = int(grid)
+        self.s1 = nn.Sequential(nn.Conv2d(3, 64, 3, stride=2, padding=1, bias=False), ResConvBlock(64))
+        self.s2 = nn.Sequential(nn.Conv2d(64, 128, 3, stride=2, padding=1, bias=False), ResConvBlock(128))
+        self.s3 = nn.Sequential(nn.Conv2d(128, 256, 3, stride=2, padding=1, bias=False), ResConvBlock(256))
+        self.s4 = nn.Sequential(nn.Conv2d(256, 384, 3, stride=2, padding=1, bias=False), ResConvBlock(384))
+        self.fuse = nn.Conv2d(256 + 384, d_model, kernel_size=1, bias=False)
+        self.norm = RMSNorm(d_model)
+
+    def forward(self, pixel_values):
+        x = self.s1(pixel_values)
+        x = self.s2(x)
+        f3 = self.s3(x)  # (B, 256, ~48, ~48)
+        f4 = self.s4(f3)  # (B, 384, ~24, ~24)
+        p3 = F.adaptive_avg_pool2d(f3, (self.grid, self.grid))
+        p4 = F.interpolate(f4, size=(self.grid, self.grid), mode="bilinear", align_corners=False)
+        out = self.fuse(torch.cat([p3, p4], dim=1))  # (B, d_model, grid, grid)
+        toks = out.flatten(2).transpose(1, 2).contiguous()  # (B, grid*grid, d_model)
+        return self.norm(toks)
 
 
 class RMSNorm(nn.Module):
@@ -201,6 +247,13 @@ class PaintGPT(nn.Module):
         self.img_pos = nn.Parameter(torch.zeros(1, cfg.img_patches, cfg.d_model))
         self.mod_text = nn.Parameter(torch.zeros(1, 1, cfg.d_model))
         self.mod_img = nn.Parameter(torch.zeros(1, 1, cfg.d_model))
+        if cfg.use_pixel_fpn:
+            g_side = int(round(math.sqrt(cfg.img_patches)))
+            self.pixel_fpn = PixelFPNStem(d_model=cfg.d_model, grid=g_side)
+            self.fpn_scale = nn.Parameter(torch.tensor(0.10))
+        else:
+            self.pixel_fpn = None
+            self.fpn_scale = None
 
         self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layers)])
         self.norm_f = RMSNorm(cfg.d_model)
@@ -215,6 +268,8 @@ class PaintGPT(nn.Module):
         for name, p in self.named_parameters():
             if name.endswith(("proj.weight", "out_proj.weight", "w3.weight")):
                 nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * cfg.n_layers))
+        if self.pixel_fpn is not None:
+            nn.init.normal_(self.pixel_fpn.fuse.weight, mean=0.0, std=0.002)
 
         self.register_buffer("rope_cos", None, persistent=False)
         self.register_buffer("rope_sin", None, persistent=False)
@@ -234,7 +289,7 @@ class PaintGPT(nn.Module):
             self.rope_cos, self.rope_sin = cos, sin
         return self.rope_cos[offset : offset + seq_len], self.rope_sin[offset : offset + seq_len]
 
-    def _build_ctx(self, text_feats, text_mask=None, img_feats=None, img_mask=None, dtype=torch.bfloat16):
+    def _build_ctx(self, text_feats, text_mask=None, img_feats=None, img_mask=None, pixel_values=None, dtype=torch.bfloat16):
         ctx_t = self.text_proj(text_feats.to(dtype)) + self.mod_text.to(dtype)
         if text_mask is None:
             text_mask = torch.ones((text_feats.shape[0], text_feats.shape[1]), dtype=torch.bool, device=text_feats.device)
@@ -243,15 +298,19 @@ class PaintGPT(nn.Module):
         ctx_i = self.img_proj(img_feats.to(dtype)) + self.img_pos[:, : img_feats.shape[1], :].to(dtype) + self.mod_img.to(dtype)
         if img_mask is None:
             img_mask = torch.ones((img_feats.shape[0], img_feats.shape[1]), dtype=torch.bool, device=img_feats.device)
+        if self.pixel_fpn is not None and pixel_values is not None:
+            fpn_toks = self.pixel_fpn(pixel_values.to(dtype))
+            fpn_toks = fpn_toks * img_mask.unsqueeze(-1).to(fpn_toks.dtype)
+            ctx_i = ctx_i + self.fpn_scale.to(dtype) * fpn_toks
         ctx = torch.cat([ctx_i, ctx_t], dim=1)
         mask = torch.cat([img_mask, text_mask], dim=1)
         return ctx, mask
 
-    def forward(self, idx, text_feats, text_mask=None, img_feats=None, img_mask=None, targets=None):
+    def forward(self, idx, text_feats, text_mask=None, img_feats=None, img_mask=None, pixel_values=None, targets=None, loss_weights=None):
         B, T = idx.shape
         eff_w = self._eff_emb_weight()
         x = F.embedding(idx, eff_w)
-        ctx, ctx_mask = self._build_ctx(text_feats, text_mask, img_feats, img_mask, dtype=x.dtype)
+        ctx, ctx_mask = self._build_ctx(text_feats, text_mask, img_feats, img_mask, pixel_values=pixel_values, dtype=x.dtype)
         cos, sin = self._get_rope(T, idx.device, offset=0)
 
         if self.grad_checkpointing and self.training:
@@ -267,7 +326,15 @@ class PaintGPT(nn.Module):
         logits = F.linear(self.norm_f(x), eff_w)
         loss = None
         if targets is not None:
-            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1), ignore_index=PAD)
+            if loss_weights is not None:
+                per_tok = F.cross_entropy(
+                    logits.reshape(-1, logits.size(-1)), targets.reshape(-1), ignore_index=PAD, reduction="none"
+                ).view_as(targets)
+                valid = (targets != PAD).float()
+                w = loss_weights.to(per_tok.dtype) * valid.to(per_tok.dtype)
+                loss = (per_tok * w).sum() / w.sum().clamp_min(1.0)
+            else:
+                loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1), ignore_index=PAD)
         return logits, loss
 
     @torch.inference_mode()
@@ -279,6 +346,7 @@ class PaintGPT(nn.Module):
         uncond_mask=None,
         img_feats=None,
         img_mask=None,
+        pixel_values=None,
         uncond_img_feats=None,
         uncond_img_mask=None,
         max_new_tokens=6200,
@@ -293,13 +361,16 @@ class PaintGPT(nn.Module):
         dtype = self.tok_emb.weight.dtype
         use_cfg = (uncond_feats is not None and cfg_scale > 1.0)
 
-        ctx_cond, mask_cond = self._build_ctx(text_feats, text_mask, img_feats, img_mask, dtype=dtype)
+        ctx_cond, mask_cond = self._build_ctx(
+            text_feats, text_mask, img_feats, img_mask, pixel_values=pixel_values, dtype=dtype
+        )
         if use_cfg:
             if img_feats is not None and uncond_img_feats is None:
                 uncond_img_feats = torch.zeros_like(img_feats)
                 uncond_img_mask = torch.zeros((B, img_feats.shape[1]), dtype=torch.bool, device=device)
+            uncond_pix = torch.zeros_like(pixel_values) if pixel_values is not None else None
             ctx_uncond, mask_uncond = self._build_ctx(
-                uncond_feats, uncond_mask, uncond_img_feats, uncond_img_mask, dtype=dtype
+                uncond_feats, uncond_mask, uncond_img_feats, uncond_img_mask, pixel_values=uncond_pix, dtype=dtype
             )
             ctx_all = torch.cat([ctx_cond, ctx_uncond], dim=0)
             mask_all = torch.cat([mask_cond, mask_uncond], dim=0)

@@ -170,8 +170,9 @@ def main():
         pix = torch.stack([pil_to_siglip_tensor(im, img_size=img_size) for im in plans], dim=0)
         has_img = torch.ones(len(plans), dtype=torch.bool)
         i_f, i_m = encode_images(sig_model.vision_model, pix, has_img, device, amp_dtype, num_patches=num_patches)
+        pix_dev = pix.to(device) if getattr(model.cfg, "use_pixel_fpn", False) else None
     else:
-        i_f, i_m = None, None
+        i_f, i_m, pix_dev = None, None, None
 
     # Stage B: PaintGPT autoregressive vector generation
     torch.manual_seed(args.seed)
@@ -181,6 +182,7 @@ def main():
             t_f, t_m,
             uncond_feats=u_f, uncond_mask=u_m,
             img_feats=i_f, img_mask=i_m,
+            pixel_values=pix_dev,
             max_new_tokens=min(args.max_tokens, model.cfg.max_seq_len - 16),
             temperature=args.temperature,
             top_p=args.top_p,

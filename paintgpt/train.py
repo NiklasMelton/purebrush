@@ -93,7 +93,10 @@ def get_siglip_vision_grid(vision_encoder):
 
 
 class PaintingDataset(Dataset):
-    def __init__(self, rows, img_store=None, max_seq_len=6656, img_size=224, augment=True, img_drop=0.20, cfg_drop=0.05):
+    def __init__(
+        self, rows, img_store=None, max_seq_len=6656, img_size=224,
+        augment=True, img_drop=0.20, cfg_drop=0.05, detail_weight=1.0,
+    ):
         self.rows = rows
         self.img_store = img_store
         self.max_seq_len = max_seq_len
@@ -101,6 +104,7 @@ class PaintingDataset(Dataset):
         self.augment = augment
         self.img_drop = img_drop
         self.cfg_drop = cfg_drop
+        self.detail_weight = float(detail_weight)
 
     def __len__(self):
         return len(self.rows)
@@ -134,7 +138,7 @@ class PaintingDataset(Dataset):
             cap = r["caption_medium"]
 
         doc = json.loads(r["drawing_json"])
-        toks, cap, aug_info = encode_drawing(
+        toks, cap, aug_info, weights = encode_drawing(
             doc,
             max_seq_len=self.max_seq_len,
             rng=rng,
@@ -142,6 +146,8 @@ class PaintingDataset(Dataset):
             caption=cap,
             allow_geom_aug=(not has_img),
             return_aug=True,
+            detail_weight=self.detail_weight,
+            return_weights=True,
         )
 
         pix = None
@@ -157,21 +163,23 @@ class PaintingDataset(Dataset):
         if pix is None:
             pix = torch.zeros((3, self.img_size, self.img_size), dtype=torch.float32)
 
-        return toks, cap, pix, has_img
+        return toks, weights, cap, pix, has_img
 
 
 def make_collate_fn(max_seq_len=6656):
     def _collate(batch):
-        toks_list, caps, pix_list, has_img_list = zip(*batch)
+        toks_list, weights_list, caps, pix_list, has_img_list = zip(*batch)
         max_len = max(len(t) for t in toks_list)
         max_len = min(max_seq_len, ((max_len + 15) // 16) * 16)
         x = torch.full((len(batch), max_len), PAD, dtype=torch.long)
-        for i, t in enumerate(toks_list):
+        w = torch.zeros((len(batch), max_len), dtype=torch.float32)
+        for i, (t, wt) in enumerate(zip(toks_list, weights_list)):
             L = min(len(t), max_len)
             x[i, :L] = torch.tensor(t[:L], dtype=torch.long)
+            w[i, :L] = torch.tensor(wt[:L], dtype=torch.float32)
         pix = torch.stack(pix_list, dim=0)
         has_img = torch.tensor(has_img_list, dtype=torch.bool)
-        return x, list(caps), pix, has_img
+        return x, w, list(caps), pix, has_img
     return _collate
 
 
@@ -268,11 +276,13 @@ def sample_and_eval_dual(model, sig_proc, sig_model, val_rows, img_store, svg2dr
             i_f, i_m = encode_images(vision_encoder, p_pix, p_has, device, amp_dtype, num_patches=num_patches)
 
             t0 = time.perf_counter()
+            p_pix_dev = p_pix.to(device) if getattr(model.cfg, "use_pixel_fpn", False) else None
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=torch.cuda.is_available()):
                 seqs = model.generate(
                     t_f, t_m,
                     uncond_feats=u_f, uncond_mask=u_m,
                     img_feats=i_f, img_mask=i_m,
+                    pixel_values=p_pix_dev,
                     max_new_tokens=min(6200, model.cfg.max_seq_len - 16),
                     temperature=0.72,
                     top_p=0.92,
@@ -419,6 +429,8 @@ def main():
     ap.add_argument("--max-rows", type=int, default=0, help="Optional row cap for fast smoke tests")
     ap.add_argument("--siglip-ckpt", default="google/siglip2-so400m-patch14-224", help="Frozen SigLIP 2 model ID")
     ap.add_argument("--init-ckpt", default="", help="Optional warm-start checkpoint when checkpoint_latest.pt is absent")
+    ap.add_argument("--use-pixel-fpn", action="store_true", help="Enable trainable multi-scale pixel Conv/FPN stem")
+    ap.add_argument("--detail-weight", type=float, default=1.0, help="Loss multiplier (>1) for L2 & small L1 strokes")
     ap.add_argument("--stop-file", default="", help="If this file appears, save checkpoint_latest.pt and exit cleanly")
     ap.add_argument("--early-stop-patience", type=int, default=0, help="Stop after N evals without improvement (0=off)")
     ap.add_argument("--early-stop-min-delta", type=float, default=0.001, help="Min val_loss drop to reset patience")
@@ -514,11 +526,11 @@ def main():
 
     train_ds = PaintingDataset(
         train_rows, img_store=img_store, max_seq_len=args.max_seq_len, img_size=img_size,
-        augment=True, img_drop=args.img_drop, cfg_drop=args.cfg_drop,
+        augment=True, img_drop=args.img_drop, cfg_drop=args.cfg_drop, detail_weight=args.detail_weight,
     )
     val_ds = PaintingDataset(
         val_rows, img_store=img_store, max_seq_len=args.max_seq_len, img_size=img_size,
-        augment=False, img_drop=0.0, cfg_drop=0.0,
+        augment=False, img_drop=0.0, cfg_drop=0.0, detail_weight=1.0,
     ) if is_main else None
     collate = make_collate_fn(args.max_seq_len)
     train_loader = DataLoader(
@@ -537,13 +549,17 @@ def main():
         n_heads=args.n_heads,
         d_ff=args.d_ff,
         img_patches=img_patches,
+        use_pixel_fpn=bool(args.use_pixel_fpn),
         dropout=0.08,
     )
     raw_model = PaintGPT(cfg).to(device)
     raw_model.grad_checkpointing = bool(args.grad_checkpoint)
     n_params = sum(p.numel() for p in raw_model.parameters())
     if is_main:
-        print(f"Dual-Mode PaintGPT params: {n_params / 1e6:.2f}M | config={asdict(cfg)}", flush=True)
+        print(
+            f"Dual-Mode PaintGPT params: {n_params / 1e6:.2f}M | detail_weight={args.detail_weight} | config={asdict(cfg)}",
+            flush=True,
+        )
 
     decay_params = [p for n, p in raw_model.named_parameters() if p.dim() >= 2]
     nodecay_params = [p for n, p in raw_model.named_parameters() if p.dim() < 2]
@@ -565,11 +581,15 @@ def main():
     elif args.init_ckpt and Path(args.init_ckpt).exists():
         ck = torch.load(args.init_ckpt, map_location=device, weights_only=False)
         old_p = ck["model"]["img_pos"].shape[1] if "img_pos" in ck["model"] else img_patches
-        raw_model.load_state_dict(interpolate_img_pos_state_dict(ck["model"], img_patches))
+        sd_init = interpolate_img_pos_state_dict(ck["model"], img_patches)
+        missing, unexpected = raw_model.load_state_dict(sd_init, strict=False)
+        bad_missing = [k for k in missing if not (k.startswith("pixel_fpn.") or k == "fpn_scale")]
+        if bad_missing or unexpected:
+            raise RuntimeError(f"Warm-start key mismatch: bad_missing={bad_missing}, unexpected={unexpected}")
         if is_main:
             print(
                 f"Warm-started weights from {args.init_ckpt} (step={ck.get('step', '?')}, "
-                f"img_pos {old_p} -> {img_patches})",
+                f"img_pos {old_p} -> {img_patches}, new_fpn_keys={len(missing)})",
                 flush=True,
             )
 
@@ -611,23 +631,28 @@ def main():
         step_loss = 0.0
         for acc_i in range(args.grad_accum):
             try:
-                x, caps, pix, has_img = next(train_iter)
+                x, w, caps, pix, has_img = next(train_iter)
             except StopIteration:
                 train_iter = iter(train_loader)
-                x, caps, pix, has_img = next(train_iter)
+                x, w, caps, pix, has_img = next(train_iter)
 
             x = x.to(device, non_blocking=True)
             inp, tgt = x[:, :-1], x[:, 1:]
+            lw = w[:, 1:].to(device, non_blocking=True) if args.detail_weight > 1.0 else None
             t_feats, t_mask = encode_texts(sig_proc, text_encoder, caps, device)
             if img_store is not None:
                 i_feats, i_mask = encode_images(vision_encoder, pix, has_img, device, amp_dtype)
+                pix_dev = pix.to(device, non_blocking=True) if cfg.use_pixel_fpn else None
             else:
-                i_feats, i_mask = None, None
+                i_feats, i_mask, pix_dev = None, None, None
 
             sync_ctx = model.no_sync() if (is_ddp and acc_i < args.grad_accum - 1) else torch.enable_grad()
             with sync_ctx:
                 with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=torch.cuda.is_available()):
-                    _, loss = model(inp, t_feats, text_mask=t_mask, img_feats=i_feats, img_mask=i_mask, targets=tgt)
+                    _, loss = model(
+                        inp, t_feats, text_mask=t_mask, img_feats=i_feats, img_mask=i_mask,
+                        pixel_values=pix_dev, targets=tgt, loss_weights=lw,
+                    )
                     loss_scaled = loss / args.grad_accum
                 scaler.scale(loss_scaled).backward()
             step_loss += float(loss.item()) / args.grad_accum
@@ -652,13 +677,17 @@ def main():
                 raw_model.eval()
                 val_plan_losses, val_text_losses = [], []
                 with torch.inference_mode():
-                    for vx, vcaps, vpix, vhas in val_loader:
+                    for vx, _vw, vcaps, vpix, vhas in val_loader:
                         vx = vx.to(device, non_blocking=True)
                         vf, vm = encode_texts(sig_proc, text_encoder, vcaps, device)
                         with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=torch.cuda.is_available()):
                             if img_store is not None:
                                 vif, vim = encode_images(vision_encoder, vpix, vhas, device, amp_dtype)
-                                _, vl_p = raw_model(vx[:, :-1], vf, text_mask=vm, img_feats=vif, img_mask=vim, targets=vx[:, 1:])
+                                vpix_dev = vpix.to(device, non_blocking=True) if cfg.use_pixel_fpn else None
+                                _, vl_p = raw_model(
+                                    vx[:, :-1], vf, text_mask=vm, img_feats=vif, img_mask=vim,
+                                    pixel_values=vpix_dev, targets=vx[:, 1:],
+                                )
                                 val_plan_losses.append(float(vl_p.item()))
                             _, vl_t = raw_model(vx[:, :-1], vf, text_mask=vm, img_feats=None, img_mask=None, targets=vx[:, 1:])
                             val_text_losses.append(float(vl_t.item()))

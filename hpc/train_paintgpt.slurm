@@ -45,6 +45,8 @@ IMG_DROP=${IMG_DROP:-0.20}
 GRAD_CKPT=${GRAD_CKPT:-1}
 SIGLIP_CKPT=${SIGLIP_CKPT:-google/siglip2-so400m-patch14-224}
 INIT_CKPT=${INIT_CKPT:-}
+USE_PIXEL_FPN=${USE_PIXEL_FPN:-0}
+DETAIL_WEIGHT=${DETAIL_WEIGHT:-1.0}
 STOP_V100_JOB=${STOP_V100_JOB:-}
 EARLY_STOP_PATIENCE=${EARLY_STOP_PATIENCE:-0}
 EARLY_STOP_MIN_DELTA=${EARLY_STOP_MIN_DELTA:-0.001}
@@ -99,6 +101,12 @@ if [[ -n "${SIGLIP_CKPT:-}" ]]; then
 fi
 if [[ -n "${INIT_CKPT:-}" && -f "$INIT_CKPT" ]]; then
   EXTRA_ARGS+=(--init-ckpt "$INIT_CKPT")
+fi
+if [[ "${USE_PIXEL_FPN:-0}" == "1" ]]; then
+  EXTRA_ARGS+=(--use-pixel-fpn)
+fi
+if [[ -n "${DETAIL_WEIGHT:-}" && "${DETAIL_WEIGHT}" != "1.0" ]]; then
+  EXTRA_ARGS+=(--detail-weight "$DETAIL_WEIGHT")
 fi
 if [[ "${EARLY_STOP_PATIENCE:-0}" != "0" ]]; then
   EXTRA_ARGS+=(--early-stop-patience "$EARLY_STOP_PATIENCE" --early-stop-min-delta "$EARLY_STOP_MIN_DELTA" --early-stop-min-step "$EARLY_STOP_MIN_STEP")

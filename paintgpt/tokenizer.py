@@ -277,7 +277,17 @@ def apply_image_augmentation(pil_img, aug_params):
     return im
 
 
-def encode_drawing(doc, max_seq_len=6656, rng=None, augment=False, caption="", allow_geom_aug=True, return_aug=False):
+def encode_drawing(
+    doc,
+    max_seq_len=6656,
+    rng=None,
+    augment=False,
+    caption="",
+    allow_geom_aug=True,
+    return_aug=False,
+    detail_weight=1.0,
+    return_weights=False,
+):
     """
     Encode a drawing.js dict into a 1D int64 token list (<= max_seq_len) starting with BOS and ending with EOS.
     When `allow_geom_aug=False` (used for image-conditioned Option 2), only exact horizontal flip + HSV jitter
@@ -343,6 +353,7 @@ def encode_drawing(doc, max_seq_len=6656, rng=None, augment=False, caption="", a
     ordered = l0_kept + l1_kept + l2_kept
 
     toks = [BOS]
+    weights = [1.0] if return_weights else None
     cur_layer = -1
 
     for s in ordered:
@@ -351,6 +362,17 @@ def encode_drawing(doc, max_seq_len=6656, rng=None, augment=False, caption="", a
         pts_raw = s.get("points", [])
         if not pts_raw:
             continue
+
+        s_weight = 1.0
+        if return_weights and detail_weight > 1.0:
+            if layer == 2:
+                s_weight = float(detail_weight)
+            elif layer == 1:
+                xs = [p[0] for p in pts_raw]
+                ys = [p[1] for p in pts_raw]
+                bbox_area = (max(xs) - min(xs)) * (max(ys) - min(ys))
+                if bbox_area < 225.0:  # small focal foreground polygon (< 2.25% of canvas)
+                    s_weight = float(detail_weight)
 
         chunk = []
         if layer != cur_layer:
@@ -399,12 +421,21 @@ def encode_drawing(doc, max_seq_len=6656, rng=None, augment=False, caption="", a
         if len(toks) + len(chunk) + 1 > max_seq_len:
             break
         toks.extend(chunk)
+        if weights is not None:
+            weights.extend([s_weight] * len(chunk))
         cur_layer = layer
 
     toks.append(EOS)
+    if weights is not None:
+        weights.append(1.0)
+    if return_aug and return_weights:
+        aug_info = {"do_flip": do_flip, "do_col": do_col, "dh": dh, "ds": ds, "dv": dv}
+        return toks, caption, aug_info, weights
     if return_aug:
         aug_info = {"do_flip": do_flip, "do_col": do_col, "dh": dh, "ds": ds, "dv": dv}
         return toks, caption, aug_info
+    if return_weights:
+        return toks, caption, weights
     return toks, caption
 
 
