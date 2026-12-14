@@ -1,25 +1,56 @@
 """
-PaintGPT (~58M parameters): Autoregressive drawing.js Transformer conditioned on
-token-level SigLIP 2 text embeddings via Cross-Attention + RoPE + SwiGLU + RMSNorm + CFG.
+PaintGPT (Dual-Mode Spatial-Plan + Text Autoregressive drawing.js Transformer):
+  - Near-lossless tokenizer v3 (16x16x16 1-token RGB, 201x201 0.5-unit grid, 8-bucket opacity, 6-bucket pressure)
+  - Joint Cross-Attention over 256 SigLIP 2 (16x16) spatial visual-plan patches + 64 SigLIP 2 text tokens
+  - Learned 2D spatial patch positional bias + modality embeddings + 20% image-plan dropout (supports BOTH
+    Visual-Plan-to-Vector AND pure Text-to-Vector in a single checkpoint!)
+  - RoPE + SwiGLU + RMSNorm + optional activation checkpointing + KV-cached grammar-safe CFG generation.
 """
 from dataclasses import dataclass
 import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_ckpt
 
-from paintgpt.tokenizer import BOS, EOS, PAD, VOCAB_SIZE, GrammarStateMachine
+from paintgpt.tokenizer import (
+    BOS, COLOR_BASE, DIR_BASE, DY_BASE, DELTA_MAX, EOS, PAD, PRESS_BASE,
+    PRESS_BUCKETS, VOCAB_SIZE, X_BASE, GrammarStateMachine, build_token_geom_features,
+)
+
+
+def interpolate_img_pos_state_dict(state_dict, target_patches: int):
+    """Interpolate 2D learned img_pos (1, old_n, D) -> (1, target_patches, D) via bicubic when upgrading grid res."""
+    if "img_pos" not in state_dict:
+        return state_dict
+    pos = state_dict["img_pos"]
+    old_n = pos.shape[1]
+    if old_n == target_patches:
+        return state_dict
+    old_g = int(round(math.sqrt(old_n)))
+    new_g = int(round(math.sqrt(target_patches)))
+    if old_g * old_g != old_n or new_g * new_g != target_patches:
+        raise ValueError(f"Non-square img_pos interpolation: {old_n} -> {target_patches}")
+    d = pos.shape[2]
+    pos_2d = pos.float().transpose(1, 2).reshape(1, d, old_g, old_g)
+    pos_new = F.interpolate(pos_2d, size=(new_g, new_g), mode="bicubic", align_corners=False)
+    pos_new = pos_new.reshape(1, d, target_patches).transpose(1, 2).to(pos.dtype)
+    sd = dict(state_dict)
+    sd["img_pos"] = pos_new
+    return sd
 
 
 @dataclass
 class PaintGPTConfig:
     vocab_size: int = VOCAB_SIZE
-    max_seq_len: int = 2048
-    d_model: int = 512
-    n_layers: int = 12
-    n_heads: int = 8
-    d_ff: int = 1536
+    max_seq_len: int = 6656
+    d_model: int = 768
+    n_layers: int = 18
+    n_heads: int = 12
+    d_ff: int = 2048
     text_dim: int = 1152
+    img_dim: int = 1152
+    img_patches: int = 256   # 16x16 SigLIP 2 spatial grid
     dropout: float = 0.05
 
 
@@ -154,22 +185,43 @@ class PaintGPT(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
+        self.register_buffer("tok_geom", torch.from_numpy(build_token_geom_features()), persistent=False)
+        self.geom_proj = nn.Linear(8, cfg.d_model, bias=False)
+
+        # Text conditioning projector
         self.text_proj = nn.Sequential(
             nn.Linear(cfg.text_dim, cfg.d_model, bias=False),
             RMSNorm(cfg.d_model),
         )
+        # Spatial visual-plan conditioning projector + learned 2D patch positional embeddings
+        self.img_proj = nn.Sequential(
+            nn.Linear(cfg.img_dim, cfg.d_model, bias=False),
+            RMSNorm(cfg.d_model),
+        )
+        self.img_pos = nn.Parameter(torch.zeros(1, cfg.img_patches, cfg.d_model))
+        self.mod_text = nn.Parameter(torch.zeros(1, 1, cfg.d_model))
+        self.mod_img = nn.Parameter(torch.zeros(1, 1, cfg.d_model))
+
         self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layers)])
         self.norm_f = RMSNorm(cfg.d_model)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         self.lm_head.weight = self.tok_emb.weight  # weight tying
 
         self.apply(self._init_weights)
+        nn.init.normal_(self.geom_proj.weight, mean=0.0, std=0.01)
+        nn.init.normal_(self.img_pos, mean=0.0, std=0.02)
+        nn.init.normal_(self.mod_text, mean=0.0, std=0.02)
+        nn.init.normal_(self.mod_img, mean=0.0, std=0.02)
         for name, p in self.named_parameters():
             if name.endswith(("proj.weight", "out_proj.weight", "w3.weight")):
                 nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * cfg.n_layers))
 
         self.register_buffer("rope_cos", None, persistent=False)
         self.register_buffer("rope_sin", None, persistent=False)
+        self.grad_checkpointing = False
+
+    def _eff_emb_weight(self):
+        return self.tok_emb.weight + self.geom_proj(self.tok_geom.to(self.tok_emb.weight.dtype))
 
     def _init_weights(self, m):
         if isinstance(m, (nn.Linear, nn.Embedding)):
@@ -182,14 +234,37 @@ class PaintGPT(nn.Module):
             self.rope_cos, self.rope_sin = cos, sin
         return self.rope_cos[offset : offset + seq_len], self.rope_sin[offset : offset + seq_len]
 
-    def forward(self, idx, text_feats, text_mask=None, targets=None):
+    def _build_ctx(self, text_feats, text_mask=None, img_feats=None, img_mask=None, dtype=torch.bfloat16):
+        ctx_t = self.text_proj(text_feats.to(dtype)) + self.mod_text.to(dtype)
+        if text_mask is None:
+            text_mask = torch.ones((text_feats.shape[0], text_feats.shape[1]), dtype=torch.bool, device=text_feats.device)
+        if img_feats is None:
+            return ctx_t, text_mask
+        ctx_i = self.img_proj(img_feats.to(dtype)) + self.img_pos[:, : img_feats.shape[1], :].to(dtype) + self.mod_img.to(dtype)
+        if img_mask is None:
+            img_mask = torch.ones((img_feats.shape[0], img_feats.shape[1]), dtype=torch.bool, device=img_feats.device)
+        ctx = torch.cat([ctx_i, ctx_t], dim=1)
+        mask = torch.cat([img_mask, text_mask], dim=1)
+        return ctx, mask
+
+    def forward(self, idx, text_feats, text_mask=None, img_feats=None, img_mask=None, targets=None):
         B, T = idx.shape
-        x = self.tok_emb(idx)
-        ctx = self.text_proj(text_feats.to(x.dtype))
+        eff_w = self._eff_emb_weight()
+        x = F.embedding(idx, eff_w)
+        ctx, ctx_mask = self._build_ctx(text_feats, text_mask, img_feats, img_mask, dtype=x.dtype)
         cos, sin = self._get_rope(T, idx.device, offset=0)
-        for blk in self.blocks:
-            x, _, _ = blk(x, cos, sin, ctx, ctx_mask=text_mask)
-        logits = self.lm_head(self.norm_f(x))
+
+        if self.grad_checkpointing and self.training:
+            for blk in self.blocks:
+                def _fn(h_in, b=blk):
+                    h_out, _, _ = b(h_in, cos, sin, ctx, ctx_mask=ctx_mask)
+                    return h_out
+                x = grad_ckpt(_fn, x, use_reentrant=False)
+        else:
+            for blk in self.blocks:
+                x, _, _ = blk(x, cos, sin, ctx, ctx_mask=ctx_mask)
+
+        logits = F.linear(self.norm_f(x), eff_w)
         loss = None
         if targets is not None:
             loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1), ignore_index=PAD)
@@ -202,25 +277,35 @@ class PaintGPT(nn.Module):
         text_mask,
         uncond_feats=None,
         uncond_mask=None,
-        max_new_tokens=1900,
-        temperature=0.85,
+        img_feats=None,
+        img_mask=None,
+        uncond_img_feats=None,
+        uncond_img_mask=None,
+        max_new_tokens=6200,
+        temperature=0.80,
         top_p=0.92,
-        cfg_scale=2.5,
+        cfg_scale=2.0,
         use_grammar=True,
     ):
-        """Fast KV-cached CFG autoregressive generation with optional exact drawing.js grammar constraint."""
+        """Fast KV-cached CFG autoregressive generation with exact v3 drawing.js grammar constraint."""
         device = text_feats.device
         B = text_feats.shape[0]
+        dtype = self.tok_emb.weight.dtype
         use_cfg = (uncond_feats is not None and cfg_scale > 1.0)
 
+        ctx_cond, mask_cond = self._build_ctx(text_feats, text_mask, img_feats, img_mask, dtype=dtype)
         if use_cfg:
-            ctx_all = self.text_proj(torch.cat([text_feats, uncond_feats], dim=0).to(self.tok_emb.weight.dtype))
-            mask_all = torch.cat([text_mask, uncond_mask], dim=0) if text_mask is not None else None
-            B_eff = 2 * B
+            if img_feats is not None and uncond_img_feats is None:
+                uncond_img_feats = torch.zeros_like(img_feats)
+                uncond_img_mask = torch.zeros((B, img_feats.shape[1]), dtype=torch.bool, device=device)
+            ctx_uncond, mask_uncond = self._build_ctx(
+                uncond_feats, uncond_mask, uncond_img_feats, uncond_img_mask, dtype=dtype
+            )
+            ctx_all = torch.cat([ctx_cond, ctx_uncond], dim=0)
+            mask_all = torch.cat([mask_cond, mask_uncond], dim=0)
         else:
-            ctx_all = self.text_proj(text_feats.to(self.tok_emb.weight.dtype))
-            mask_all = text_mask
-            B_eff = B
+            ctx_all = ctx_cond
+            mask_all = mask_cond
 
         cur = torch.full((B, 1), BOS, dtype=torch.long, device=device)
         out = [cur]
@@ -228,21 +313,21 @@ class PaintGPT(nn.Module):
         ctx_kvs = [None] * len(self.blocks)
         fsms = [GrammarStateMachine() for _ in range(B)] if use_grammar else None
         finished = torch.zeros(B, dtype=torch.bool, device=device)
+        eff_w = self._eff_emb_weight()
 
         for step in range(max_new_tokens):
             inp = torch.cat([cur, cur], dim=0) if use_cfg else cur
-            x = self.tok_emb(inp)
+            x = F.embedding(inp, eff_w)
             cos, sin = self._get_rope(1, device, offset=step)
             for li, blk in enumerate(self.blocks):
                 x, kv_caches[li], ctx_kvs[li] = blk(
                     x, cos, sin, ctx_all, ctx_mask=mask_all, kv_cache=kv_caches[li], ctx_kv=ctx_kvs[li], use_cache=True
                 )
-            logits = self.lm_head(self.norm_f(x))[:, -1, :].float()  # (B_eff, V)
+            logits = F.linear(self.norm_f(x), eff_w)[:, -1, :].float()
             if use_cfg:
                 l_cond, l_uncond = logits[:B], logits[B:]
                 logits = l_uncond + cfg_scale * (l_cond - l_uncond)
 
-            # Enforce grammar mask so 100% of outputs are valid drawing.js
             if fsms is not None:
                 gmask = torch.full_like(logits, float("-inf"))
                 for bi, fsm in enumerate(fsms):
