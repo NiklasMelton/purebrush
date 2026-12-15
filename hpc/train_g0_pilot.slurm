@@ -8,7 +8,7 @@
 #SBATCH --ntasks=1
 #SBATCH --gres=gpu:V100-SXM2-32GB:2
 #SBATCH --cpus-per-task=6
-#SBATCH --mem=48G
+#SBATCH --mem=64G
 #SBATCH --time=06:00:00
 #SBATCH --requeue
 #SBATCH --comment=project=paintgpt-data
@@ -27,6 +27,7 @@ STEPS=${STEPS:-12000}
 BATCH_PER_GPU=${BATCH_PER_GPU:-16}
 GRAD_ACCUM=${GRAD_ACCUM:-2}
 LR=${LR:-4e-4}
+DETAIL_WEIGHT=${DETAIL_WEIGHT:-1.25}
 AE_CKPT=${AE_CKPT:-}
 CANVAS_BIN=${CANVAS_BIN:-}
 CANVAS_IDX=${CANVAS_IDX:-}
@@ -70,6 +71,7 @@ run torchrun --standalone --nproc_per_node="$NGPUS" \
   --batch-size "$BATCH_PER_GPU" \
   --grad-accum "$GRAD_ACCUM" \
   --lr "$LR" \
+  --detail-weight "$DETAIL_WEIGHT" \
   --grad-checkpoint \
   --workers 3 \
   "${EXTRA[@]}"

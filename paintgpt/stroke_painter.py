@@ -160,7 +160,9 @@ class ConditionalVertexSlotDecoder(nn.Module):
     """
     Spatial-Grounded Causal Intra-Stroke Vertex AR Micro-Decoder (2L d=256, FP32-safe).
     Slot k (0..V-2) attends causally to previous vertices 0..k AND reads the local FPN feature
-    at (vx[k], vy[k]) via bilinear grid_sample, letting polygons trace exact image contours.
+    at (vx[k], vy[k]) via bilinear grid_sample, predicting relative deltas:
+      dx_k in [-100, +100] (201 classes), then dy_k conditioned on dx_k!
+    Eliminates both (x, y) independence mode-collapse and global-coordinate jumps.
     """
 
     def __init__(self, d_global=512, d_local=256, n_layers=2, n_heads=4, max_verts=24, dropout=0.05):
@@ -170,35 +172,38 @@ class ConditionalVertexSlotDecoder(nn.Module):
         self.fpn_v_proj = nn.Linear(d_global, d_local, bias=False)
         self.vx_emb = nn.Embedding(201, d_local)
         self.vy_emb = nn.Embedding(201, d_local)
+        self.dx_cond_emb = nn.Embedding(201, d_local)
         self.slot_emb = nn.Parameter(torch.zeros(1, max_verts, d_local))
         self.blocks = nn.ModuleList([LocalVertexBlock(d_local, n_heads, dropout=dropout) for _ in range(n_layers)])
         self.norm = RMSNorm(d_local)
-        self.head_x = nn.Linear(d_local, 201)
-        self.head_y = nn.Linear(d_local, 201)
+        self.head_dx = nn.Linear(d_local, 201)
+        self.head_dy = nn.Linear(d_local, 201)
         nn.init.normal_(self.slot_emb, mean=0.0, std=0.02)
 
-    def forward(self, h_cond, in_vx, in_vy, fpn_v=None):
+    def _encode_seq(self, h_cond, in_vx, in_vy, fpn_v=None):
+        L = in_vx.shape[1]
+        c = self.cond_proj(h_cond.float()).unsqueeze(1)
+        x = c + self.slot_emb[:, :L, :].float() + self.vx_emb(in_vx).float() + self.vy_emb(in_vy).float()
+        if fpn_v is not None:
+            x = x + self.fpn_v_proj(fpn_v.float())
+        for blk in self.blocks:
+            x = blk(x)
+        return self.norm(x)
+
+    def forward(self, h_cond, in_vx, in_vy, tgt_dx, fpn_v=None):
         """
         Teacher-forced causal forward (in FP32 for V100 stability):
-          h_cond: (N, d_global)
-          in_vx, in_vy: (N, L) previous vertex coords
-          fpn_v: optional (N, L, d_global) local FPN features sampled at (in_vx, in_vy)
-        Returns logits for slots 1..L: (N, L, 201) each.
+          Returns (dx_logits, dy_logits) where dy_logits is conditioned on tgt_dx!
         """
         with torch.amp.autocast(device_type=h_cond.device.type, enabled=False):
-            L = in_vx.shape[1]
-            c = self.cond_proj(h_cond.float()).unsqueeze(1)
-            x = c + self.slot_emb[:, :L, :].float() + self.vx_emb(in_vx).float() + self.vy_emb(in_vy).float()
-            if fpn_v is not None:
-                x = x + self.fpn_v_proj(fpn_v.float())
-            for blk in self.blocks:
-                x = blk(x)
-            x = self.norm(x)
-            return self.head_x(x), self.head_y(x)
+            h = self._encode_seq(h_cond, in_vx, in_vy, fpn_v=fpn_v)
+            dx_logits = self.head_dx(h)
+            dy_logits = self.head_dy(h + self.dx_cond_emb(tgt_dx))
+            return dx_logits, dy_logits
 
     @torch.inference_mode()
     def sample_verts(self, h_cond, ax, ay, nv, fpn_map=None, temperature=0.0):
-        """Autoregressively decode vertices 1..max(nv)-1 given anchor (ax, ay) and FPN map (B, D, H, W)."""
+        """Autoregressively decode vertices 1..max(nv)-1 via conditional (dx -> dy) deltas."""
         B = h_cond.shape[0]
         max_v = int(nv.max().item())
         vx = torch.zeros((B, self.max_verts), dtype=torch.long, device=h_cond.device)
@@ -207,13 +212,20 @@ class ConditionalVertexSlotDecoder(nn.Module):
         vy[:, 0] = ay
         for k in range(1, max_v):
             fpn_v = sample_fpn_at_coords(fpn_map, vx[:, :k], vy[:, :k]) if fpn_map is not None else None
-            lx, ly = self.forward(h_cond, vx[:, :k], vy[:, :k], fpn_v=fpn_v)
-            if temperature <= 0.0:
-                vx[:, k] = lx[:, -1, :].argmax(dim=-1)
-                vy[:, k] = ly[:, -1, :].argmax(dim=-1)
-            else:
-                vx[:, k] = torch.multinomial(F.softmax(lx[:, -1, :] / temperature, dim=-1), 1).squeeze(-1)
-                vy[:, k] = torch.multinomial(F.softmax(ly[:, -1, :] / temperature, dim=-1), 1).squeeze(-1)
+            with torch.amp.autocast(device_type=h_cond.device.type, enabled=False):
+                h = self._encode_seq(h_cond, vx[:, :k], vy[:, :k], fpn_v=fpn_v)[:, -1, :]
+                lx = self.head_dx(h)
+                if temperature <= 0.0:
+                    dx_idx = lx.argmax(dim=-1)
+                else:
+                    dx_idx = torch.multinomial(F.softmax(lx / temperature, dim=-1), 1).squeeze(-1)
+                ly = self.head_dy(h + self.dx_cond_emb(dx_idx))
+                if temperature <= 0.0:
+                    dy_idx = ly.argmax(dim=-1)
+                else:
+                    dy_idx = torch.multinomial(F.softmax(ly / temperature, dim=-1), 1).squeeze(-1)
+            vx[:, k] = (vx[:, k - 1] + (dx_idx - 100)).clamp(0, 200)
+            vy[:, k] = (vy[:, k - 1] + (dy_idx - 100)).clamp(0, 200)
         return vx, vy
 
 
@@ -362,20 +374,20 @@ class StrokePainter(nn.Module):
             mw = w[mask].float()
             return (per * mw).sum() / mw.sum().clamp_min(1.0)
 
-        # Stage A: Predict WHERE & WHAT primitive (prim, layer, anchor_x, anchor_y, n_verts)
+        # Stage A: Autoregressive intra-stroke factorization: prim -> layer -> ax -> ay -> nv
         l_prim = w_ce(self.head_prim(h), prim_t, valid)
-        l_layer = w_ce(self.head_layer(h), batch["layer"], not_eos)
-        l_ax = w_ce(self.head_ax(h), batch["ax"], not_eos)
-        l_ay = w_ce(self.head_ay(h), batch["ay"], not_eos)
-        l_nv = w_ce(self.head_nv(h), batch["nv"], not_eos)
+        h_l = h + self.prim_emb(prim_t)
+        l_layer = w_ce(self.head_layer(h_l), batch["layer"], not_eos)
+        h_ax = h_l + self.layer_emb(batch["layer"])
+        l_ax = w_ce(self.head_ax(h_ax), batch["ax"], not_eos)
+        h_ay = h_ax + self.ax_emb(batch["ax"])
+        l_ay = w_ce(self.head_ay(h_ay), batch["ay"], not_eos)
+        h_nv = h_ay + self.ay_emb(batch["ay"])
+        l_nv = w_ce(self.head_nv(h_nv), batch["nv"], not_eos)
 
         # Stage B: Condition color & brush attributes on local FPN feature at (ax, ay) + (prim, layer, ax, ay, nv)
         fpn_anchor = sample_fpn_at_coords(fpn_map, batch["ax"], batch["ay"]).to(h.dtype)  # (B, T, D)
-        h_attr = (
-            h + fpn_anchor
-            + self.prim_emb(prim_t) + self.layer_emb(batch["layer"])
-            + self.ax_emb(batch["ax"]) + self.ay_emb(batch["ay"]) + self.nv_emb(batch["nv"])
-        )
+        h_attr = h_nv + self.nv_emb(batch["nv"]) + fpn_anchor
         l_c0 = w_ce(self.head_c0(h_attr), batch["c0"], not_eos)
         l_soft = w_ce(self.head_soft(h_attr), batch["soft"], not_eos)
         l_dir = w_ce(self.head_dir(h_attr), batch["dir_idx"], is_grad)
@@ -385,7 +397,7 @@ class StrokePainter(nn.Module):
         l_hp = w_ce(self.head_has_press(h_attr), batch["has_p"], is_curv)
         l_pm = w_ce(self.head_press_mag(h_attr), batch["p_mag"], has_p_mask)
 
-        # Stage C: Spatial-Grounded Causal Intra-Stroke Vertex Micro-Decoder
+        # Stage C: Spatial-Grounded Causal Intra-Stroke Vertex Micro-Decoder (relative dx -> dy deltas)
         if not_eos.any():
             h_sel = h[not_eos] + fpn_anchor[not_eos]
             cond_attr = self._embed_stroke_attrs(
@@ -395,21 +407,20 @@ class StrokePainter(nn.Module):
                 batch["p_mag"][not_eos], batch["ax"][not_eos], batch["ay"][not_eos],
                 batch["nv"][not_eos], geom6=None,
             )
-            # Sample local FPN features at every input vertex (B, T, V-1) then index by not_eos
             fpn_v_all = sample_fpn_at_coords(fpn_map, batch["verts_x"][:, :, :-1], batch["verts_y"][:, :, :-1])
             fpn_v_sel = fpn_v_all[not_eos]  # (N, V-1, D)
             tx = batch["verts_x"][not_eos]  # (N, V)
             ty = batch["verts_y"][not_eos]
             nv_sel = batch["nv"][not_eos]   # (N,)
-            vx_logits, vy_logits = self.vertex_decoder(h_sel + cond_attr, tx[:, :-1], ty[:, :-1], fpn_v=fpn_v_sel)
-            tgt_x = tx[:, 1:]
-            tgt_y = ty[:, 1:]
-            L = tgt_x.shape[1]
+            tgt_dx = (tx[:, 1:] - tx[:, :-1] + 100).clamp(0, 200)
+            tgt_dy = (ty[:, 1:] - ty[:, :-1] + 100).clamp(0, 200)
+            dx_logits, dy_logits = self.vertex_decoder(h_sel + cond_attr, tx[:, :-1], ty[:, :-1], tgt_dx, fpn_v=fpn_v_sel)
+            L = tgt_dx.shape[1]
             slot_idx = torch.arange(1, L + 1, device=device).unsqueeze(0)
             vmask = slot_idx < nv_sel.unsqueeze(1)
             mw_v = w[not_eos].float().unsqueeze(1).expand(-1, L)[vmask]
-            lx = (F.cross_entropy(vx_logits[vmask].float(), tgt_x[vmask], reduction="none") * mw_v).sum() / mw_v.sum().clamp_min(1.0)
-            ly = (F.cross_entropy(vy_logits[vmask].float(), tgt_y[vmask], reduction="none") * mw_v).sum() / mw_v.sum().clamp_min(1.0)
+            lx = (F.cross_entropy(dx_logits[vmask].float(), tgt_dx[vmask], reduction="none") * mw_v).sum() / mw_v.sum().clamp_min(1.0)
+            ly = (F.cross_entropy(dy_logits[vmask].float(), tgt_dy[vmask], reduction="none") * mw_v).sum() / mw_v.sum().clamp_min(1.0)
             l_verts = 0.5 * (lx + ly)
         else:
             l_verts = h.sum() * 0.0
@@ -470,21 +481,21 @@ class StrokePainter(nn.Module):
                 x = blk.decode_step(x, cos, sin, k_caches[i], v_caches[i], pos, ctx_ks[i], ctx_vs[i])
             h = self.norm_f(x).squeeze(1)
 
-            # Stage A: primitive + layer + anchor + vertex count
-            prim = _sample(self.head_prim(h), temperature * 0.7)
-            layer = _sample(self.head_layer(h), temperature * 0.5)
-            ax = _sample(self.head_ax(h), temperature)
-            ay = _sample(self.head_ay(h), temperature)
-            nv = _sample(self.head_nv(h), temperature * 0.7).clamp(3, self.cfg.max_verts)
+            # Stage A: Autoregressive prim -> layer -> ax -> ay -> nv
+            prim = _sample(self.head_prim(h), temperature * 0.6)
+            h_l = h + self.prim_emb(prim)
+            layer = _sample(self.head_layer(h_l), temperature * 0.4)
+            h_ax = h_l + self.layer_emb(layer)
+            ax = _sample(self.head_ax(h_ax), temperature)
+            h_ay = h_ax + self.ax_emb(ax)
+            ay = _sample(self.head_ay(h_ay), temperature)
+            h_nv = h_ay + self.ay_emb(ay)
+            nv = _sample(self.head_nv(h_nv), temperature * 0.6).clamp(3, self.cfg.max_verts)
             nv = torch.where(prim == PRIM_CURVED, torch.full_like(nv, 4), nv)
 
             # Stage B: FPN-grounded color & brush attributes at (ax, ay)
             fpn_anchor = sample_fpn_at_coords(fpn_map, ax, ay).to(h.dtype)
-            h_attr = (
-                h + fpn_anchor
-                + self.prim_emb(prim) + self.layer_emb(layer)
-                + self.ax_emb(ax) + self.ay_emb(ay) + self.nv_emb(nv)
-            )
+            h_attr = h_nv + self.nv_emb(nv) + fpn_anchor
             dir_idx = _sample(self.head_dir(h_attr), temperature * 0.5)
             c0 = _sample(self.head_c0(h_attr), temperature * 0.7)
             c1 = _sample(self.head_c1(h_attr), temperature * 0.7)
