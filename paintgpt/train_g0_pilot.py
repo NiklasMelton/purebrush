@@ -353,7 +353,7 @@ def evaluate_painter(model, arch, val_rows, img_bin, img_idx_map, svg2drawing, o
     if arch == "stroke":
         for i in range(0, len(sel), 8):
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
-                recs_b = model.generate_strokes(pix9[i : i + 8], max_strokes=320, temperature=0.0)
+                recs_b = model.generate_strokes(pix9[i : i + 8], max_strokes=320, temperature=0.55)
             for recs in recs_b:
                 toks = stroke_records_to_v3_tokens(recs, max_fill_verts=24)
                 pred_docs.append(decode_tokens(toks))
@@ -367,7 +367,8 @@ def evaluate_painter(model, arch, val_rows, img_bin, img_idx_map, svg2drawing, o
                     dummy_txt, dummy_m,
                     pixel_values=pix9[i : i + bs],
                     max_new_tokens=3180,
-                    temperature=0.0,
+                    temperature=0.60,
+                    top_p=0.92,
                     cfg_scale=1.0,
                     use_grammar=True,
                 )
