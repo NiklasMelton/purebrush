@@ -38,6 +38,17 @@ from paintgpt.train import (  # noqa: E402
 
 PAINTERLY_SUFFIX = ", oil painting on canvas, expressive brushwork, rich lighting, museum fine art, borderless, full bleed, no picture frame"
 
+UNSEEN_PROMPTS = [
+    ("unseen_fox", "A red fox sitting in a snowy birch forest at golden hour."),
+    ("unseen_gondola", "A Venetian gondola gliding down a sunlit canal lined with terracotta palazzos."),
+    ("unseen_fisherman", "A weathered fisherman in a yellow raincoat mending nets on a wooden pier."),
+    ("unseen_teapot", "A steaming copper teapot beside fresh lemons and blue ceramic cups on a linen tablecloth."),
+    ("unseen_owl", "A great horned owl perched on a gnarled oak branch under a starry twilight sky."),
+    ("unseen_windmill", "A medieval stone windmill overlooking a field of blooming purple lavender."),
+    ("unseen_balloon", "A colorful hot air balloon drifting above misty autumn canyon cliffs."),
+    ("unseen_cat", "A calico cat sleeping on a sunlit windowsill surrounded by potted terracotta plants."),
+]
+
 
 def load_paintgpt(ckpt_path, device):
     ck = torch.load(ckpt_path, map_location=device, weights_only=False)
@@ -108,6 +119,9 @@ def main():
     ap.add_argument("--pass1-dir", default="", help="Optional dir with precomputed <slug>_plan.png, <slug>.json, <slug>_paint.png (skips SD-Turbo & Pass 1)")
     ap.add_argument("--refiner-max-tokens", type=int, default=1800)
     ap.add_argument("--refiner-temp", type=float, default=0.60)
+    ap.add_argument("--refiner-passes", type=int, default=1, help="Number of iterative Pass-2 refinement loops (e.g. 2)")
+    ap.add_argument("--refiner-best-of", type=int, default=1, help="Best-of-K reranking per refinement pass")
+    ap.add_argument("--prompt-set", choices=["default", "unseen"], default="default")
     ap.add_argument("--svg2drawing", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--prompt", default="", help="Single prompt (if empty, runs 8-prompt benchmark suite)")
@@ -134,6 +148,8 @@ def main():
 
     if args.prompt:
         items = [("custom", args.prompt)]
+    elif args.prompt_set == "unseen":
+        items = list(UNSEEN_PROMPTS)
     else:
         items = list(EVAL_PROMPTS)
     slugs = [s for s, _ in items]
@@ -223,7 +239,7 @@ def main():
         painted = render_via_node(docs, out_dir, slugs, args.svg2drawing)
         print(f"Stage B (PaintGPT Pass 1): {len(docs)} paintings in {dt_paint:.2f}s ({dt_paint/len(docs):.2f}s/img)", flush=True)
 
-    # Optional Stage C: Pass-2 Iterative Residual Detail Refiner ([Target I, Canvas C1, I - C1] -> crisp detail strokes!)
+    # Optional Stage C: Iterative Pass-2 Residual Detail Refiner (supports --refiner-passes N & --refiner-best-of K)
     if args.refiner_ckpt and plans is not None:
         if model is not None:
             del model
@@ -231,34 +247,84 @@ def main():
             torch.cuda.empty_cache()
         ref_model, ref_step = load_paintgpt(args.refiner_ckpt, device)
         ckpt_step = ref_step
-        c1_pix = torch.stack([pil_to_siglip_tensor(im, img_size=img_size) for im in painted], dim=0)
-        pix_9ch = torch.cat([pix, c1_pix, pix - c1_pix], dim=1).to(device)
-        t_r0 = time.perf_counter()
-        with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device == "cuda")):
-            ref_seqs = ref_model.generate(
-                t_f, t_m,
-                uncond_feats=u_f, uncond_mask=u_m,
-                img_feats=i_f, img_mask=i_m,
-                pixel_values=pix_9ch,
-                max_new_tokens=min(args.refiner_max_tokens, ref_model.cfg.max_seq_len - 16),
-                temperature=args.refiner_temp,
-                top_p=args.top_p,
-                cfg_scale=args.cfg_scale,
-                use_grammar=True,
+
+        # Precompute target SigLIP 2 features once for fast Best-of-K reranking
+        with torch.inference_mode():
+            pl_in = sig_proc(images=plans, return_tensors="pt").to(device)
+            pl_f_ref = sig_model.get_image_features(pixel_values=pl_in["pixel_values"].float())
+            if not torch.is_tensor(pl_f_ref):
+                pl_f_ref = pl_f_ref.pooler_output
+            pl_f_ref = pl_f_ref.float() / pl_f_ref.float().norm(dim=-1, keepdim=True).clamp_min(1e-8)
+
+        def _score_against_plans(cand_imgs, plan_imgs):
+            psnrs_c = []
+            for p_im, c_im in zip(plan_imgs, cand_imgs):
+                o_np = np.asarray(p_im.resize((400, 400), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+                g_np = np.asarray(c_im.resize((400, 400), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+                psnrs_c.append(float(-10.0 * np.log10(((o_np - g_np) ** 2).mean() + 1e-12)))
+            with torch.inference_mode():
+                c_in = sig_proc(images=cand_imgs, return_tensors="pt").to(device)
+                c_f = sig_model.get_image_features(pixel_values=c_in["pixel_values"].float())
+                if not torch.is_tensor(c_f):
+                    c_f = c_f.pooler_output
+                c_f = c_f.float() / c_f.float().norm(dim=-1, keepdim=True).clamp_min(1e-8)
+                rcos_c = (c_f * pl_f_ref).sum(dim=-1).detach().cpu().numpy().tolist()
+            return [0.55 * r + 0.45 * min(1.2, p / 25.0) for r, p in zip(rcos_c, psnrs_c)], psnrs_c, rcos_c
+
+        cur_scores, _, _ = _score_against_plans(painted, plans)
+        K = max(1, int(args.refiner_best_of))
+        for pass_i in range(1, max(1, int(args.refiner_passes)) + 1):
+            c_pix = torch.stack([pil_to_siglip_tensor(im, img_size=img_size) for im in painted], dim=0)
+            pix_9ch = torch.cat([pix, c_pix, pix - c_pix], dim=1).to(device)
+            t_r0 = time.perf_counter()
+
+            best_docs = list(docs)
+            best_imgs = list(painted)
+            best_sc = list(cur_scores)
+            pass_toks = args.refiner_max_tokens if pass_i == 1 else max(900, args.refiner_max_tokens // 2)
+
+            for k_i in range(K):
+                torch.manual_seed(args.seed + pass_i * 1000 + k_i * 97)
+                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device == "cuda")):
+                    ref_seqs = ref_model.generate(
+                        t_f, t_m,
+                        uncond_feats=u_f, uncond_mask=u_m,
+                        img_feats=i_f, img_mask=i_m,
+                        pixel_values=pix_9ch,
+                        max_new_tokens=min(pass_toks, ref_model.cfg.max_seq_len - 16),
+                        temperature=args.refiner_temp if K == 1 else (args.refiner_temp + 0.08 * k_i),
+                        top_p=args.top_p,
+                        cfg_scale=args.cfg_scale,
+                        use_grammar=True,
+                    )
+                ref_docs = [decode_tokens(s) for s in ref_seqs.cpu().numpy().tolist()]
+                cand_docs = [
+                    {"version": 1, "strokes": list(d1["strokes"]) + list(d2["strokes"])}
+                    for d1, d2 in zip(docs, ref_docs)
+                ]
+                cand_slugs = [f"{s}_p{pass_i}k{k_i}" for s in slugs]
+                cand_imgs = render_via_node(cand_docs, out_dir, cand_slugs, args.svg2drawing)
+                sc_k, _, _ = _score_against_plans(cand_imgs, plans)
+                for i_d in range(len(slugs)):
+                    if sc_k[i_d] > best_sc[i_d] or (K == 1 and pass_i == 1):
+                        best_sc[i_d] = sc_k[i_d]
+                        best_docs[i_d] = cand_docs[i_d]
+                        best_imgs[i_d] = cand_imgs[i_d]
+
+            docs = best_docs
+            painted = best_imgs
+            cur_scores = best_sc
+            dt_ref = time.perf_counter() - t_r0
+            dt_paint += dt_ref
+            print(
+                f"Stage C Pass {pass_i}/{args.refiner_passes} (Bo{K}, step={ref_step}): "
+                f"{dt_ref:.2f}s ({dt_ref/len(docs):.2f}s/img)",
+                flush=True,
             )
-        dt_ref = time.perf_counter() - t_r0
-        ref_docs = [decode_tokens(s) for s in ref_seqs.cpu().numpy().tolist()]
-        for i_d, (slug, d1, d2) in enumerate(zip(slugs, docs, ref_docs)):
-            merged = {"version": 1, "strokes": list(d1["strokes"]) + list(d2["strokes"])}
-            docs[i_d] = merged
-            (out_dir / f"{slug}.json").write_text(json.dumps(merged))
-        painted = render_via_node(docs, out_dir, slugs, args.svg2drawing)
-        dt_paint += dt_ref
-        print(
-            f"Stage C (Pass-2 Residual Refiner step={ref_step}): +{len(ref_docs)} refinements in "
-            f"{dt_ref:.2f}s ({dt_ref/len(ref_docs):.2f}s/img)",
-            flush=True,
-        )
+
+        for slug, doc, im in zip(slugs, docs, painted):
+            (out_dir / f"{slug}.json").write_text(json.dumps(doc))
+            im.save(out_dir / f"{slug}_paint.png")
 
     # Score alignment with SigLIP 2
     with torch.inference_mode():
