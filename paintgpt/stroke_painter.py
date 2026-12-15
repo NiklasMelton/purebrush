@@ -1,0 +1,469 @@
+"""
+Stage-2 Primary Architecture: Stroke-Level Conditional Autoregressive Vector Painter (~45M).
+
+Architecture:
+  - PixelFPNStem (9-ch [Target, Canvas, Target-Canvas] at 256^2 -> 32x32 = 1,024 spatial tokens, 5.79M)
+  - 8L d=512 d_ff=1368 Global Stroke Transformer (RoPE, SwiGLU, RMSNorm, Cross-Attn to FPN)
+  - Global stroke heads: prim(4), layer(3), grad_dir(5), color0(4096), color1(4096), soft(5),
+    weight(4), opac(8), has_pressure(2), press_mag(6), anchor_x(201), anchor_y(201), n_verts(25)
+  - Conditional Local Vertex-Slot Decoder: 2-layer Transformer (d=256, 4 heads) with self-attention
+    across all 24 vertex slots, conditioned on global hidden state + sampled stroke attributes,
+    predicting 201-bin (x, y) grid coordinates in canonical top-left-most clockwise order.
+
+Emits canonical stroke records -> `stroke_records_to_v3_tokens` -> `decode_tokens` (100% valid drawing.js v1).
+"""
+from dataclasses import dataclass
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_ckpt
+
+from paintgpt.model import PixelFPNStem, RMSNorm, apply_rope, build_rope_cache
+from paintgpt.stroke_codec import PRIM_CURVED, PRIM_EOS, PRIM_FILL_FLAT, PRIM_FILL_GRAD
+
+
+@dataclass
+class StrokePainterConfig:
+    d_model: int = 512
+    n_layers: int = 8
+    n_heads: int = 8
+    d_ff: int = 1368
+    fpn_in_ch: int = 9
+    fpn_grid: int = 32
+    max_strokes: int = 320
+    max_verts: int = 24
+    local_d: int = 256
+    local_layers: int = 2
+    local_heads: int = 4
+    dropout: float = 0.05
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, d_model, d_ff, dropout=0.05):
+        super().__init__()
+        self.w12 = nn.Linear(d_model, 2 * d_ff, bias=False)
+        self.w3 = nn.Linear(d_ff, d_model, bias=False)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x):
+        a, b = self.w12(x).chunk(2, dim=-1)
+        return self.drop(self.w3(F.silu(a) * b))
+
+
+class StrokeTransformerBlock(nn.Module):
+    def __init__(self, cfg: StrokePainterConfig):
+        super().__init__()
+        self.n_heads = cfg.n_heads
+        self.head_dim = cfg.d_model // cfg.n_heads
+        self.dropout = cfg.dropout
+
+        self.norm1 = RMSNorm(cfg.d_model)
+        self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=False)
+        self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+
+        self.norm2 = RMSNorm(cfg.d_model)
+        self.cq = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.ckv = nn.Linear(cfg.d_model, 2 * cfg.d_model, bias=False)
+        self.cproj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+
+        self.norm3 = RMSNorm(cfg.d_model)
+        self.ff = SwiGLU(cfg.d_model, cfg.d_ff, dropout=cfg.dropout)
+
+    def precompute_ctx_kv(self, ctx):
+        B, S, _ = ctx.shape
+        k, v = self.ckv(ctx).chunk(2, dim=-1)
+        k = k.view(B, S, self.n_heads, self.head_dim).transpose(1, 2).contiguous()
+        v = v.view(B, S, self.n_heads, self.head_dim).transpose(1, 2).contiguous()
+        return k, v
+
+    def forward(self, x, cos, sin, ctx):
+        B, T, C = x.shape
+        q, k, v = self.qkv(self.norm1(x)).chunk(3, dim=-1)
+        q = apply_rope(q.view(B, T, self.n_heads, self.head_dim).transpose(1, 2), cos, sin)
+        k = apply_rope(k.view(B, T, self.n_heads, self.head_dim).transpose(1, 2), cos, sin)
+        v = v.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=self.dropout if self.training else 0.0)
+        x = x + self.proj(y.transpose(1, 2).contiguous().view(B, T, C))
+
+        S = ctx.shape[1]
+        q2 = self.cq(self.norm2(x)).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        k2, v2 = self.ckv(ctx).chunk(2, dim=-1)
+        k2 = k2.view(B, S, self.n_heads, self.head_dim).transpose(1, 2)
+        v2 = v2.view(B, S, self.n_heads, self.head_dim).transpose(1, 2)
+        y2 = F.scaled_dot_product_attention(q2, k2, v2, dropout_p=self.dropout if self.training else 0.0)
+        x = x + self.cproj(y2.transpose(1, 2).contiguous().view(B, T, C))
+        return x + self.ff(self.norm3(x))
+
+    def decode_step(self, x, cos, sin, k_cache, v_cache, pos, ctx_k, ctx_v):
+        B, _, C = x.shape
+        q, k, v = self.qkv(self.norm1(x)).chunk(3, dim=-1)
+        q = apply_rope(q.view(B, 1, self.n_heads, self.head_dim).transpose(1, 2), cos, sin)
+        k = apply_rope(k.view(B, 1, self.n_heads, self.head_dim).transpose(1, 2), cos, sin)
+        v = v.view(B, 1, self.n_heads, self.head_dim).transpose(1, 2)
+        k_cache[:, :, pos : pos + 1, :] = k
+        v_cache[:, :, pos : pos + 1, :] = v
+        y = F.scaled_dot_product_attention(q, k_cache[:, :, : pos + 1, :], v_cache[:, :, : pos + 1, :])
+        x = x + self.proj(y.transpose(1, 2).contiguous().view(B, 1, C))
+
+        q2 = self.cq(self.norm2(x)).view(B, 1, self.n_heads, self.head_dim).transpose(1, 2)
+        y2 = F.scaled_dot_product_attention(q2, ctx_k, ctx_v)
+        x = x + self.cproj(y2.transpose(1, 2).contiguous().view(B, 1, C))
+        return x + self.ff(self.norm3(x))
+
+
+class LocalVertexBlock(nn.Module):
+    def __init__(self, d_local, n_heads, dropout=0.05):
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = d_local // n_heads
+        self.dropout = dropout
+        self.norm1 = RMSNorm(d_local)
+        self.qkv = nn.Linear(d_local, 3 * d_local, bias=False)
+        self.proj = nn.Linear(d_local, d_local, bias=False)
+        self.norm2 = RMSNorm(d_local)
+        self.ff = SwiGLU(d_local, d_local * 2, dropout=dropout)
+
+    def forward(self, x):
+        B, V, C = x.shape
+        q, k, v = self.qkv(self.norm1(x)).chunk(3, dim=-1)
+        q = q.view(B, V, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(B, V, self.n_heads, self.head_dim).transpose(1, 2)
+        v = v.view(B, V, self.n_heads, self.head_dim).transpose(1, 2)
+        y = F.scaled_dot_product_attention(q, k, v, dropout_p=self.dropout if self.training else 0.0)
+        x = x + self.proj(y.transpose(1, 2).contiguous().view(B, V, C))
+        return x + self.ff(self.norm2(x))
+
+
+class ConditionalVertexSlotDecoder(nn.Module):
+    """
+    Conditional local vertex-slot decoder with self-attention across vertex slots.
+    Takes (N, d_global) conditioned stroke representation and predicts (N, max_verts, 201) x/y logits.
+    """
+
+    def __init__(self, d_global=512, d_local=256, n_layers=2, n_heads=4, max_verts=24, dropout=0.05):
+        super().__init__()
+        self.cond_proj = nn.Linear(d_global, d_local, bias=False)
+        self.slot_emb = nn.Parameter(torch.zeros(1, max_verts, d_local))
+        self.blocks = nn.ModuleList([LocalVertexBlock(d_local, n_heads, dropout=dropout) for _ in range(n_layers)])
+        self.norm = RMSNorm(d_local)
+        self.head_x = nn.Linear(d_local, 201)
+        self.head_y = nn.Linear(d_local, 201)
+        nn.init.normal_(self.slot_emb, mean=0.0, std=0.02)
+
+    def forward(self, h_cond):
+        # h_cond: (N, d_global)
+        x = self.slot_emb.to(h_cond.dtype) + self.cond_proj(h_cond).unsqueeze(1)
+        for blk in self.blocks:
+            x = blk(x)
+        x = self.norm(x)
+        return self.head_x(x), self.head_y(x)
+
+
+class StrokePainter(nn.Module):
+    """~45M Unified 9-Ch FPN-Only Stroke-Level Conditional AR Painter."""
+
+    def __init__(self, cfg: StrokePainterConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.fpn = PixelFPNStem(in_ch=cfg.fpn_in_ch, d_model=cfg.d_model, grid=cfg.fpn_grid)
+        self.img_pos = nn.Parameter(torch.zeros(1, cfg.fpn_grid * cfg.fpn_grid, cfg.d_model))
+
+        # BOS stroke embedding + previous-stroke attribute & vertex summary embeddings
+        self.bos_emb = nn.Parameter(torch.zeros(1, 1, cfg.d_model))
+        self.prim_emb = nn.Embedding(4, cfg.d_model)
+        self.layer_emb = nn.Embedding(3, cfg.d_model)
+        self.dir_emb = nn.Embedding(5, cfg.d_model)
+        self.c0_emb = nn.Embedding(4096, cfg.d_model)
+        self.c1_emb = nn.Embedding(4096, cfg.d_model)
+        self.soft_emb = nn.Embedding(5, cfg.d_model)
+        self.weight_emb = nn.Embedding(4, cfg.d_model)
+        self.opac_emb = nn.Embedding(8, cfg.d_model)
+        self.has_press_emb = nn.Embedding(2, cfg.d_model)
+        self.press_mag_emb = nn.Embedding(6, cfg.d_model)
+        self.ax_emb = nn.Embedding(201, cfg.d_model)
+        self.ay_emb = nn.Embedding(201, cfg.d_model)
+        self.nv_emb = nn.Embedding(cfg.max_verts + 1, cfg.d_model)
+        # Compact geometry summary of previous stroke's vertices (mean/min/max x,y -> d_model)
+        self.prev_geom_proj = nn.Linear(6, cfg.d_model, bias=False)
+
+        self.blocks = nn.ModuleList([StrokeTransformerBlock(cfg) for _ in range(cfg.n_layers)])
+        self.norm_f = RMSNorm(cfg.d_model)
+
+        # Global stroke heads (weight-tied color0/color1 projections save 4M params!)
+        self.head_prim = nn.Linear(cfg.d_model, 4)
+        self.head_layer = nn.Linear(cfg.d_model, 3)
+        self.head_dir = nn.Linear(cfg.d_model, 5)
+        self.head_c0 = nn.Linear(cfg.d_model, 4096, bias=False)
+        self.head_c0.weight = self.c0_emb.weight
+        self.head_c1 = nn.Linear(cfg.d_model, 4096, bias=False)
+        self.head_c1.weight = self.c1_emb.weight
+        self.head_soft = nn.Linear(cfg.d_model, 5)
+        self.head_weight = nn.Linear(cfg.d_model, 4)
+        self.head_opac = nn.Linear(cfg.d_model, 8)
+        self.head_has_press = nn.Linear(cfg.d_model, 2)
+        self.head_press_mag = nn.Linear(cfg.d_model, 6)
+        self.head_ax = nn.Linear(cfg.d_model, 201)
+        self.head_ay = nn.Linear(cfg.d_model, 201)
+        self.head_nv = nn.Linear(cfg.d_model, cfg.max_verts + 1)
+
+        self.vertex_decoder = ConditionalVertexSlotDecoder(
+            d_global=cfg.d_model,
+            d_local=cfg.local_d,
+            n_layers=cfg.local_layers,
+            n_heads=cfg.local_heads,
+            max_verts=cfg.max_verts,
+            dropout=cfg.dropout,
+        )
+
+        self.grad_checkpointing = False
+        self.register_buffer("rope_cos", None, persistent=False)
+        self.register_buffer("rope_sin", None, persistent=False)
+        self._init_weights()
+
+    def _init_weights(self):
+        for m in self.modules():
+            if isinstance(m, (nn.Linear, nn.Embedding)):
+                nn.init.normal_(m.weight, mean=0.0, std=0.02)
+                if isinstance(m, nn.Linear) and m.bias is not None:
+                    nn.init.zeros_(m.bias)
+        nn.init.normal_(self.img_pos, mean=0.0, std=0.02)
+        nn.init.normal_(self.bos_emb, mean=0.0, std=0.02)
+        for name, p in self.named_parameters():
+            if name.endswith(("proj.weight", "cproj.weight", "w3.weight")):
+                nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * self.cfg.n_layers))
+
+    def _get_rope(self, seq_len, device):
+        if self.rope_cos is None or self.rope_cos.shape[0] < seq_len or self.rope_cos.device != device:
+            cos, sin = build_rope_cache(max(seq_len, self.cfg.max_strokes + 8), self.cfg.d_model // self.cfg.n_heads, device)
+            self.rope_cos, self.rope_sin = cos, sin
+        return self.rope_cos[:seq_len], self.rope_sin[:seq_len]
+
+    def _embed_stroke_attrs(self, prim, layer, dir_idx, c0, c1, soft, weight, opac, has_p, p_mag, ax, ay, nv, geom6=None):
+        e = (
+            self.prim_emb(prim)
+            + self.layer_emb(layer)
+            + self.c0_emb(c0)
+            + self.soft_emb(soft)
+            + self.ax_emb(ax)
+            + self.ay_emb(ay)
+            + self.nv_emb(nv)
+        )
+        is_grad = (prim == PRIM_FILL_GRAD).unsqueeze(-1).to(e.dtype)
+        is_curv = (prim == PRIM_CURVED).unsqueeze(-1).to(e.dtype)
+        e = e + is_grad * (self.dir_emb(dir_idx) + self.c1_emb(c1))
+        e = e + is_curv * (self.weight_emb(weight) + self.opac_emb(opac) + self.has_press_emb(has_p) + self.press_mag_emb(p_mag))
+        if geom6 is not None:
+            e = e + self.prev_geom_proj(geom6.to(e.dtype))
+        return e
+
+    def forward_loss(self, pixel_values_9ch, batch):
+        """
+        Teacher-forced forward pass returning total loss & breakdown dict.
+        batch keys (all (B, T) long except verts_x/y (B, T, V), valid (B, T) bool, weights (B, T) float):
+          prim, layer, dir_idx, c0, c1, soft, weight, opac, has_p, p_mag, ax, ay, nv, verts_x, verts_y, geom6, valid, weights
+        """
+        B, T = batch["prim"].shape
+        device = pixel_values_9ch.device
+        dtype = self.bos_emb.dtype
+
+        ctx = self.fpn(pixel_values_9ch.to(dtype)) + self.img_pos.to(dtype)
+
+        # Shift right: input[0] = BOS, input[t] = stroke[t-1]
+        prev_emb = self._embed_stroke_attrs(
+            batch["prim"][:, :-1], batch["layer"][:, :-1], batch["dir_idx"][:, :-1],
+            batch["c0"][:, :-1], batch["c1"][:, :-1], batch["soft"][:, :-1],
+            batch["weight"][:, :-1], batch["opac"][:, :-1], batch["has_p"][:, :-1],
+            batch["p_mag"][:, :-1], batch["ax"][:, :-1], batch["ay"][:, :-1],
+            batch["nv"][:, :-1], geom6=batch["geom6"][:, :-1],
+        )
+        x = torch.cat([self.bos_emb.expand(B, 1, -1).to(prev_emb.dtype), prev_emb], dim=1)
+        cos, sin = self._get_rope(T, device)
+
+        for blk in self.blocks:
+            if self.grad_checkpointing and self.training:
+                x = grad_ckpt(blk, x, cos, sin, ctx, use_reentrant=False)
+            else:
+                x = blk(x, cos, sin, ctx)
+        h = self.norm_f(x)  # (B, T, D)
+
+        valid = batch["valid"]  # (B, T) bool (includes EOS step)
+        w = batch["weights"].to(h.dtype)  # (B, T)
+        prim_t = batch["prim"]
+        not_eos = valid & (prim_t != PRIM_EOS)
+        is_grad = not_eos & (prim_t == PRIM_FILL_GRAD)
+        is_curv = not_eos & (prim_t == PRIM_CURVED)
+        has_p_mask = is_curv & (batch["has_p"] == 1)
+
+        def w_ce(logits, target, mask):
+            if not mask.any():
+                return logits.sum() * 0.0
+            per = F.cross_entropy(logits[mask].float(), target[mask], reduction="none")
+            mw = w[mask].float()
+            return (per * mw).sum() / mw.sum().clamp_min(1.0)
+
+        l_prim = w_ce(self.head_prim(h), prim_t, valid)
+        l_layer = w_ce(self.head_layer(h), batch["layer"], not_eos)
+        l_c0 = w_ce(self.head_c0(h), batch["c0"], not_eos)
+        l_soft = w_ce(self.head_soft(h), batch["soft"], not_eos)
+        l_ax = w_ce(self.head_ax(h), batch["ax"], not_eos)
+        l_ay = w_ce(self.head_ay(h), batch["ay"], not_eos)
+        l_nv = w_ce(self.head_nv(h), batch["nv"], not_eos)
+
+        l_dir = w_ce(self.head_dir(h), batch["dir_idx"], is_grad)
+        l_c1 = w_ce(self.head_c1(h), batch["c1"], is_grad)
+        l_weight = w_ce(self.head_weight(h), batch["weight"], is_curv)
+        l_opac = w_ce(self.head_opac(h), batch["opac"], is_curv)
+        l_hp = w_ce(self.head_has_press(h), batch["has_p"], is_curv)
+        l_pm = w_ce(self.head_press_mag(h), batch["p_mag"], has_p_mask)
+
+        # Conditional Local Vertex-Slot Decoder on all non-EOS strokes
+        if not_eos.any():
+            h_sel = h[not_eos]
+            cond_attr = self._embed_stroke_attrs(
+                prim_t[not_eos], batch["layer"][not_eos], batch["dir_idx"][not_eos],
+                batch["c0"][not_eos], batch["c1"][not_eos], batch["soft"][not_eos],
+                batch["weight"][not_eos], batch["opac"][not_eos], batch["has_p"][not_eos],
+                batch["p_mag"][not_eos], batch["ax"][not_eos], batch["ay"][not_eos],
+                batch["nv"][not_eos], geom6=None,
+            )
+            vx_logits, vy_logits = self.vertex_decoder(h_sel + cond_attr)  # (N, V, 201)
+            tx = batch["verts_x"][not_eos]  # (N, V)
+            ty = batch["verts_y"][not_eos]
+            nv_sel = batch["nv"][not_eos]   # (N,)
+            V = tx.shape[1]
+            slot_idx = torch.arange(V, device=device).unsqueeze(0)
+            # Slot 0 is anchor (already predicted); predict slots 1..n_verts-1
+            vmask = (slot_idx >= 1) & (slot_idx < nv_sel.unsqueeze(1))
+            mw_v = w[not_eos].float().unsqueeze(1).expand(-1, V)[vmask]
+            lx = (F.cross_entropy(vx_logits[vmask].float(), tx[vmask], reduction="none") * mw_v).sum() / mw_v.sum().clamp_min(1.0)
+            ly = (F.cross_entropy(vy_logits[vmask].float(), ty[vmask], reduction="none") * mw_v).sum() / mw_v.sum().clamp_min(1.0)
+            l_verts = 0.5 * (lx + ly)
+        else:
+            l_verts = h.sum() * 0.0
+
+        loss = (
+            l_prim + l_layer + l_c0 + 0.5 * l_soft
+            + l_ax + l_ay + 0.5 * l_nv
+            + 0.5 * l_dir + 0.5 * l_c1
+            + 0.5 * l_weight + 0.5 * l_opac + 0.5 * l_hp + 0.5 * l_pm
+            + 2.5 * l_verts
+        )
+        stats = {
+            "loss": float(loss.item()),
+            "prim": float(l_prim.item()),
+            "c0": float(l_c0.item()),
+            "anchor": float(0.5 * (l_ax.item() + l_ay.item())),
+            "verts": float(l_verts.item()),
+        }
+        return loss, stats
+
+    @torch.inference_mode()
+    def generate_strokes(self, pixel_values_9ch, max_strokes=320, temperature=0.0):
+        """Fast static-KV-cache batch-B generation returning a list of canonical stroke record lists."""
+        device = pixel_values_9ch.device
+        dtype = self.bos_emb.dtype
+        B = pixel_values_9ch.shape[0]
+        ctx = self.fpn(pixel_values_9ch.to(dtype)) + self.img_pos.to(dtype)
+
+        ctx_ks, ctx_vs = [], []
+        for blk in self.blocks:
+            ck, cv = blk.precompute_ctx_kv(ctx)
+            ctx_ks.append(ck)
+            ctx_vs.append(cv)
+
+        head_dim = self.cfg.d_model // self.cfg.n_heads
+        k_caches = [torch.empty((B, self.cfg.n_heads, max_strokes, head_dim), device=device, dtype=dtype) for _ in range(self.cfg.n_layers)]
+        v_caches = [torch.empty((B, self.cfg.n_heads, max_strokes, head_dim), device=device, dtype=dtype) for _ in range(self.cfg.n_layers)]
+        cos_all, sin_all = self._get_rope(max_strokes, device)
+
+        def _sample(logits):
+            if temperature <= 0.0:
+                return logits.argmax(dim=-1)
+            probs = F.softmax(logits.float() / temperature, dim=-1)
+            return torch.multinomial(probs, 1).squeeze(-1)
+
+        cur_emb = self.bos_emb.expand(B, 1, -1).to(dtype)
+        finished = [False] * B
+        out_records = [[] for _ in range(B)]
+
+        for pos in range(max_strokes):
+            x = cur_emb
+            cos = cos_all[pos : pos + 1]
+            sin = sin_all[pos : pos + 1]
+            for i, blk in enumerate(self.blocks):
+                x = blk.decode_step(x, cos, sin, k_caches[i], v_caches[i], pos, ctx_ks[i], ctx_vs[i])
+            h = self.norm_f(x).squeeze(1)
+
+            prim = _sample(self.head_prim(h))
+            layer = _sample(self.head_layer(h))
+            dir_idx = _sample(self.head_dir(h))
+            c0 = _sample(self.head_c0(h))
+            c1 = _sample(self.head_c1(h))
+            soft = _sample(self.head_soft(h))
+            weight = _sample(self.head_weight(h))
+            opac = _sample(self.head_opac(h))
+            has_p = _sample(self.head_has_press(h))
+            p_mag = _sample(self.head_press_mag(h))
+            ax = _sample(self.head_ax(h))
+            ay = _sample(self.head_ay(h))
+            nv = _sample(self.head_nv(h)).clamp(3, self.cfg.max_verts)
+            # Curves always have 4 points
+            nv = torch.where(prim == PRIM_CURVED, torch.full_like(nv, 4), nv)
+
+            cond_attr = self._embed_stroke_attrs(
+                prim, layer, dir_idx, c0, c1, soft, weight, opac, has_p, p_mag, ax, ay, nv, geom6=None
+            )
+            vx_l, vy_l = self.vertex_decoder(h + cond_attr)
+            vx = vx_l.argmax(dim=-1)  # (B, V)
+            vy = vy_l.argmax(dim=-1)
+            vx[:, 0] = ax
+            vy[:, 0] = ay
+
+            # Compute geom6 summary for next step's autoregressive input
+            geom6 = torch.zeros((B, 6), device=device, dtype=torch.float32)
+            for bi in range(B):
+                if finished[bi]:
+                    continue
+                p_i = int(prim[bi].item())
+                if p_i == PRIM_EOS:
+                    finished[bi] = True
+                    continue
+                n_v = int(nv[bi].item())
+                xs_i = vx[bi, :n_v].tolist()
+                ys_i = vy[bi, :n_v].tolist()
+                pts = list(zip(xs_i, ys_i))
+                geom6[bi] = torch.tensor(
+                    [
+                        sum(xs_i) / (n_v * 100.0) - 1.0,
+                        sum(ys_i) / (n_v * 100.0) - 1.0,
+                        min(xs_i) / 100.0 - 1.0,
+                        min(ys_i) / 100.0 - 1.0,
+                        max(xs_i) / 100.0 - 1.0,
+                        max(ys_i) / 100.0 - 1.0,
+                    ],
+                    device=device,
+                )
+                out_records[bi].append(
+                    {
+                        "prim": p_i,
+                        "layer": int(layer[bi].item()),
+                        "dir_idx": int(dir_idx[bi].item()),
+                        "color0": int(c0[bi].item()),
+                        "color1": int(c1[bi].item()),
+                        "soft_idx": int(soft[bi].item()),
+                        "weight_idx": int(weight[bi].item()),
+                        "opac_idx": int(opac[bi].item()),
+                        "has_pressure": int(has_p[bi].item()),
+                        "press_mag_idx": int(p_mag[bi].item()),
+                        "anchor_x": int(ax[bi].item()),
+                        "anchor_y": int(ay[bi].item()),
+                        "n_verts": n_v,
+                        "verts_xy": pts,
+                    }
+                )
+            if all(finished):
+                break
+            cur_emb = (cond_attr + self.prev_geom_proj(geom6.to(dtype))).unsqueeze(1)
+
+        return out_records

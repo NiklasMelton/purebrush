@@ -147,8 +147,15 @@ def gather_features(emb, ddp):
         return emb
     world = dist.get_world_size()
     rank = dist.get_rank()
-    gathered = [torch.zeros_like(emb) for _ in range(world)]
-    dist.all_gather(gathered, emb)
+    backend = dist.get_backend()
+    if backend == "gloo":
+        emb_cpu = emb.detach().cpu().contiguous()
+        gathered_cpu = [torch.zeros_like(emb_cpu) for _ in range(world)]
+        dist.all_gather(gathered_cpu, emb_cpu)
+        gathered = [g.to(emb.device, non_blocking=True) for g in gathered_cpu]
+    else:
+        gathered = [torch.zeros_like(emb) for _ in range(world)]
+        dist.all_gather(gathered, emb)
     gathered[rank] = emb  # preserve gradients on local shard
     return torch.cat(gathered, dim=0)
 
@@ -224,17 +231,20 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
-    ddp = "RANK" in os.environ
-    if ddp:
-        dist.init_process_group(backend="nccl")
-        rank = dist.get_rank()
-        local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        world_size = dist.get_world_size()
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    ddp = world_size > 1
+    is_volta = (torch.cuda.is_available() and torch.cuda.get_device_capability(local_rank)[0] < 8)
+    if torch.cuda.is_available():
         torch.cuda.set_device(local_rank)
         device = torch.device(f"cuda:{local_rank}")
     else:
-        rank, local_rank, world_size = 0, 0, 1
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = torch.device("cpu")
+    if is_volta:
+        torch.backends.cudnn.enabled = False
+    if ddp:
+        dist.init_process_group(backend="gloo" if is_volta else "nccl")
 
     torch.manual_seed(args.seed + rank)
     out_dir = Path(args.out_dir)

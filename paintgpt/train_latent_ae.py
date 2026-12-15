@@ -20,6 +20,7 @@ import pyarrow.parquet as pq
 from PIL import Image, ImageDraw, ImageFile
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
@@ -192,17 +193,20 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
-    ddp = "RANK" in os.environ
-    if ddp:
-        dist.init_process_group(backend="nccl")
-        rank = dist.get_rank()
-        local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        world_size = dist.get_world_size()
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    ddp = world_size > 1
+    is_volta = (torch.cuda.is_available() and torch.cuda.get_device_capability(local_rank)[0] < 8)
+    if torch.cuda.is_available():
         torch.cuda.set_device(local_rank)
         device = torch.device(f"cuda:{local_rank}")
     else:
-        rank, local_rank, world_size = 0, 0, 1
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = torch.device("cpu")
+    if is_volta:
+        torch.backends.cudnn.enabled = False
+    if ddp:
+        dist.init_process_group(backend="gloo" if is_volta else "nccl")
 
     torch.manual_seed(args.seed + rank)
     out_dir = Path(args.out_dir)
