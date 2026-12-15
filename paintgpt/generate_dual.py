@@ -104,6 +104,10 @@ def generate_visual_plans(prompts, sd_model_id, steps, seed, device, dtype, styl
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True, help="Path to PaintGPT Dual-Mode v3 checkpoint (.pt)")
+    ap.add_argument("--refiner-ckpt", default="", help="Optional Pass-2 9-ch Residual Refiner checkpoint (.pt)")
+    ap.add_argument("--pass1-dir", default="", help="Optional dir with precomputed <slug>_plan.png, <slug>.json, <slug>_paint.png (skips SD-Turbo & Pass 1)")
+    ap.add_argument("--refiner-max-tokens", type=int, default=1800)
+    ap.add_argument("--refiner-temp", type=float, default=0.60)
     ap.add_argument("--svg2drawing", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--prompt", default="", help="Single prompt (if empty, runs 8-prompt benchmark suite)")
@@ -135,10 +139,16 @@ def main():
     slugs = [s for s, _ in items]
     prompts = [p for _, p in items]
 
-    # Stage A: Visual Plan (either user --ref-image or fast SD-Turbo)
+    # Stage A: Visual Plan (either --pass1-dir, user --ref-image, or fast SD-Turbo)
     plans = None
     dt_plan = 0.0
-    if not args.text_only:
+    if args.pass1_dir:
+        p1_dir = Path(args.pass1_dir)
+        plans = [Image.open(p1_dir / f"{s}_plan.png").convert("RGB").resize((400, 400), Image.Resampling.LANCZOS) for s in slugs]
+        for slug, im in zip(slugs, plans):
+            im.save(out_dir / f"{slug}_plan.png")
+        print(f"Loaded {len(plans)} precomputed visual plans from {p1_dir}", flush=True)
+    elif not args.text_only:
         if args.ref_image:
             ref = Image.open(args.ref_image).convert("RGB").resize((400, 400), Image.Resampling.LANCZOS)
             plans = [ref] * len(prompts)
@@ -151,17 +161,30 @@ def main():
                 im.save(out_dir / f"{slug}_plan.png")
             print(f"Stage A (SD-Turbo {args.sd_steps}-step): {len(plans)} plans in {dt_plan:.2f}s ({dt_plan/len(plans):.2f}s/img)", flush=True)
 
-    # Load Dual-Mode PaintGPT first so we auto-match its SigLIP 2 patch grid (256 -> 224px, 729 -> 384px)
-    model, ckpt_step = load_paintgpt(args.ckpt, device)
+    # Load Dual-Mode PaintGPT first (or refiner directly if --pass1-dir skips Pass 1)
+    if args.pass1_dir:
+        p1_dir = Path(args.pass1_dir)
+        docs = [json.loads((p1_dir / f"{s}.json").read_text()) for s in slugs]
+        painted = [Image.open(p1_dir / f"{s}_paint.png").convert("RGB") for s in slugs]
+        tok_counts = [0] * len(slugs)
+        dt_paint = 0.0
+        model = None
+        ckpt_step = 0
+        ck_meta = torch.load(args.refiner_ckpt or args.ckpt, map_location="cpu", weights_only=False)
+        img_patches_meta = ck_meta["cfg"].get("img_patches", 256)
+    else:
+        model, ckpt_step = load_paintgpt(args.ckpt, device)
+        img_patches_meta = getattr(model.cfg, "img_patches", 256)
+
     sig_ckpt = (
         "google/siglip2-so400m-patch14-384"
-        if getattr(model.cfg, "img_patches", 256) == 729
+        if img_patches_meta == 729
         else "google/siglip2-so400m-patch14-224"
     )
     sig_proc = AutoProcessor.from_pretrained(sig_ckpt, local_files_only=True)
     sig_model = AutoModel.from_pretrained(sig_ckpt, dtype=torch.float32, local_files_only=True).to(device).eval()
     img_size, num_patches = get_siglip_vision_grid(sig_model.vision_model)
-    print(f"Loaded PaintGPT ckpt (step={ckpt_step}, patches={num_patches}, siglip={sig_ckpt}) on {device} (amp={amp_dtype})", flush=True)
+    print(f"Loaded SigLIP 2 (patches={num_patches}, siglip={sig_ckpt}) on {device} (amp={amp_dtype})", flush=True)
 
     # Encode conditioning
     t_f, t_m = encode_texts(sig_proc, sig_model.text_model, prompts, device)
@@ -170,34 +193,72 @@ def main():
         pix = torch.stack([pil_to_siglip_tensor(im, img_size=img_size) for im in plans], dim=0)
         has_img = torch.ones(len(plans), dtype=torch.bool)
         i_f, i_m = encode_images(sig_model.vision_model, pix, has_img, device, amp_dtype, num_patches=num_patches)
-        pix_dev = pix.to(device) if getattr(model.cfg, "use_pixel_fpn", False) else None
+        pix_dev = pix.to(device) if (model is not None and getattr(model.cfg, "use_pixel_fpn", False)) else None
     else:
         i_f, i_m, pix_dev = None, None, None
 
-    # Stage B: PaintGPT autoregressive vector generation
-    torch.manual_seed(args.seed)
-    t0 = time.perf_counter()
-    with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device == "cuda")):
-        seqs = model.generate(
-            t_f, t_m,
-            uncond_feats=u_f, uncond_mask=u_m,
-            img_feats=i_f, img_mask=i_m,
-            pixel_values=pix_dev,
-            max_new_tokens=min(args.max_tokens, model.cfg.max_seq_len - 16),
-            temperature=args.temperature,
-            top_p=args.top_p,
-            cfg_scale=args.cfg_scale,
-            use_grammar=True,
-        )
-    dt_paint = time.perf_counter() - t0
-    seq_list = seqs.cpu().numpy().tolist()
-    docs = [decode_tokens(s) for s in seq_list]
-    tok_counts = [sum(1 for t in s if t != PAD) for s in seq_list]
-    for slug, doc in zip(slugs, docs):
-        (out_dir / f"{slug}.json").write_text(json.dumps(doc))
+    # Stage B: PaintGPT autoregressive vector generation (skip if loaded from --pass1-dir)
+    if model is not None:
+        torch.manual_seed(args.seed)
+        t0 = time.perf_counter()
+        with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device == "cuda")):
+            seqs = model.generate(
+                t_f, t_m,
+                uncond_feats=u_f, uncond_mask=u_m,
+                img_feats=i_f, img_mask=i_m,
+                pixel_values=pix_dev,
+                max_new_tokens=min(args.max_tokens, model.cfg.max_seq_len - 16),
+                temperature=args.temperature,
+                top_p=args.top_p,
+                cfg_scale=args.cfg_scale,
+                use_grammar=True,
+            )
+        dt_paint = time.perf_counter() - t0
+        seq_list = seqs.cpu().numpy().tolist()
+        docs = [decode_tokens(s) for s in seq_list]
+        tok_counts = [sum(1 for t in s if t != PAD) for s in seq_list]
+        for slug, doc in zip(slugs, docs):
+            (out_dir / f"{slug}.json").write_text(json.dumps(doc))
 
-    painted = render_via_node(docs, out_dir, slugs, args.svg2drawing)
-    print(f"Stage B (PaintGPT): {len(docs)} paintings in {dt_paint:.2f}s ({dt_paint/len(docs):.2f}s/img)", flush=True)
+        painted = render_via_node(docs, out_dir, slugs, args.svg2drawing)
+        print(f"Stage B (PaintGPT Pass 1): {len(docs)} paintings in {dt_paint:.2f}s ({dt_paint/len(docs):.2f}s/img)", flush=True)
+
+    # Optional Stage C: Pass-2 Iterative Residual Detail Refiner ([Target I, Canvas C1, I - C1] -> crisp detail strokes!)
+    if args.refiner_ckpt and plans is not None:
+        if model is not None:
+            del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        ref_model, ref_step = load_paintgpt(args.refiner_ckpt, device)
+        ckpt_step = ref_step
+        c1_pix = torch.stack([pil_to_siglip_tensor(im, img_size=img_size) for im in painted], dim=0)
+        pix_9ch = torch.cat([pix, c1_pix, pix - c1_pix], dim=1).to(device)
+        t_r0 = time.perf_counter()
+        with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device == "cuda")):
+            ref_seqs = ref_model.generate(
+                t_f, t_m,
+                uncond_feats=u_f, uncond_mask=u_m,
+                img_feats=i_f, img_mask=i_m,
+                pixel_values=pix_9ch,
+                max_new_tokens=min(args.refiner_max_tokens, ref_model.cfg.max_seq_len - 16),
+                temperature=args.refiner_temp,
+                top_p=args.top_p,
+                cfg_scale=args.cfg_scale,
+                use_grammar=True,
+            )
+        dt_ref = time.perf_counter() - t_r0
+        ref_docs = [decode_tokens(s) for s in ref_seqs.cpu().numpy().tolist()]
+        for i_d, (slug, d1, d2) in enumerate(zip(slugs, docs, ref_docs)):
+            merged = {"version": 1, "strokes": list(d1["strokes"]) + list(d2["strokes"])}
+            docs[i_d] = merged
+            (out_dir / f"{slug}.json").write_text(json.dumps(merged))
+        painted = render_via_node(docs, out_dir, slugs, args.svg2drawing)
+        dt_paint += dt_ref
+        print(
+            f"Stage C (Pass-2 Residual Refiner step={ref_step}): +{len(ref_docs)} refinements in "
+            f"{dt_ref:.2f}s ({dt_ref/len(ref_docs):.2f}s/img)",
+            flush=True,
+        )
 
     # Score alignment with SigLIP 2
     with torch.inference_mode():

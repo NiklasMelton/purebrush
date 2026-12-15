@@ -35,7 +35,12 @@ from paintgpt.tokenizer import (  # noqa: E402
     decode_tokens,
     encode_drawing,
 )
-from paintgpt.model import PaintGPT, PaintGPTConfig, interpolate_img_pos_state_dict  # noqa: E402
+from paintgpt.model import (  # noqa: E402
+    PaintGPT,
+    PaintGPTConfig,
+    adapt_fpn_state_dict,
+    interpolate_img_pos_state_dict,
+)
 
 EVAL_PROMPTS = [
     ("bw_sailboat", "Draw a sailboat on a lake."),
@@ -94,11 +99,12 @@ def get_siglip_vision_grid(vision_encoder):
 
 class PaintingDataset(Dataset):
     def __init__(
-        self, rows, img_store=None, max_seq_len=6656, img_size=224,
+        self, rows, img_store=None, canvas_store=None, max_seq_len=6656, img_size=224,
         augment=True, img_drop=0.20, cfg_drop=0.05, detail_weight=1.0,
     ):
         self.rows = rows
         self.img_store = img_store
+        self.canvas_store = canvas_store
         self.max_seq_len = max_seq_len
         self.img_size = int(img_size)
         self.augment = augment
@@ -151,24 +157,36 @@ class PaintingDataset(Dataset):
         )
 
         pix = None
+        fpn_pix = None
         if has_img:
             pil_im = self.img_store.get_pil(r["id"])
             if pil_im is not None:
                 if self.augment:
                     pil_im = apply_image_augmentation(pil_im, aug_info)
                 pix = pil_to_siglip_tensor(pil_im, img_size=self.img_size)
+                if self.canvas_store is not None:
+                    c_im = self.canvas_store.get_pil(r["id"])
+                    if c_im is not None:
+                        if self.augment:
+                            c_im = apply_image_augmentation(c_im, aug_info)
+                        c_pix = pil_to_siglip_tensor(c_im, img_size=self.img_size)
+                    else:
+                        c_pix = torch.zeros_like(pix)
+                    fpn_pix = torch.cat([pix, c_pix, pix - c_pix], dim=0)
             else:
                 has_img = False
 
         if pix is None:
             pix = torch.zeros((3, self.img_size, self.img_size), dtype=torch.float32)
+        if self.canvas_store is not None and fpn_pix is None:
+            fpn_pix = torch.zeros((9, self.img_size, self.img_size), dtype=torch.float32)
 
-        return toks, weights, cap, pix, has_img
+        return toks, weights, cap, pix, (fpn_pix if fpn_pix is not None else pix), has_img
 
 
 def make_collate_fn(max_seq_len=6656):
     def _collate(batch):
-        toks_list, weights_list, caps, pix_list, has_img_list = zip(*batch)
+        toks_list, weights_list, caps, pix_list, fpn_list, has_img_list = zip(*batch)
         max_len = max(len(t) for t in toks_list)
         max_len = min(max_seq_len, ((max_len + 15) // 16) * 16)
         x = torch.full((len(batch), max_len), PAD, dtype=torch.long)
@@ -178,8 +196,9 @@ def make_collate_fn(max_seq_len=6656):
             x[i, :L] = torch.tensor(t[:L], dtype=torch.long)
             w[i, :L] = torch.tensor(wt[:L], dtype=torch.float32)
         pix = torch.stack(pix_list, dim=0)
+        fpn_pix = torch.stack(fpn_list, dim=0)
         has_img = torch.tensor(has_img_list, dtype=torch.bool)
-        return x, w, list(caps), pix, has_img
+        return x, w, list(caps), pix, fpn_pix, has_img
     return _collate
 
 
@@ -242,7 +261,9 @@ def _render_docs_via_node(docs, out_dir, prefix, svg2drawing_mjs):
 
 
 @torch.inference_mode()
-def sample_and_eval_dual(model, sig_proc, sig_model, val_rows, img_store, svg2drawing_mjs, out_dir, step, device, amp_dtype):
+def sample_and_eval_dual(
+    model, sig_proc, sig_model, val_rows, img_store, svg2drawing_mjs, out_dir, step, device, amp_dtype, canvas_store=None
+):
     """
     Evaluate BOTH Dual-Mode paths:
       1. Visual-Plan-Conditioned (Option 2): 8 held-out real paintings -> PaintGPT paints them in drawing.js!
@@ -276,7 +297,17 @@ def sample_and_eval_dual(model, sig_proc, sig_model, val_rows, img_store, svg2dr
             i_f, i_m = encode_images(vision_encoder, p_pix, p_has, device, amp_dtype, num_patches=num_patches)
 
             t0 = time.perf_counter()
-            p_pix_dev = p_pix.to(device) if getattr(model.cfg, "use_pixel_fpn", False) else None
+            if getattr(model.cfg, "use_pixel_fpn", False):
+                if canvas_store is not None:
+                    c_pix = torch.stack(
+                        [pil_to_siglip_tensor(canvas_store.get_pil(r["id"]) or im, img_size=img_size) for r, im in plan_items],
+                        dim=0,
+                    )
+                    p_pix_dev = torch.cat([p_pix, c_pix, p_pix - c_pix], dim=1).to(device)
+                else:
+                    p_pix_dev = p_pix.to(device)
+            else:
+                p_pix_dev = None
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=torch.cuda.is_available()):
                 seqs = model.generate(
                     t_f, t_m,
@@ -342,7 +373,10 @@ def sample_and_eval_dual(model, sig_proc, sig_model, val_rows, img_store, svg2dr
                 "plan_sheet": str(plan_sheet_path),
             })
 
-    # --- 2. Text-Only Eval (8 prompts, Best-of-2) ---
+    # --- 2. Text-Only Eval (skip for Pass-2 Refiner since it is purely residual-conditioned) ---
+    if canvas_store is not None:
+        model.train()
+        return stats
     prompts = [p for _, p in EVAL_PROMPTS]
     slugs = [s for s, _ in EVAL_PROMPTS]
     P = len(prompts)
@@ -408,6 +442,8 @@ def main():
     ap.add_argument("--parquet", required=True)
     ap.add_argument("--img-bin", default="", help="Path to orig_img256.bin for Dual-Mode visual-plan conditioning")
     ap.add_argument("--img-idx", default="", help="Path to orig_img256_idx.parquet")
+    ap.add_argument("--canvas-bin", default="", help="Optional partial_img256.bin for Pass-2 9-ch Residual Refiner")
+    ap.add_argument("--canvas-idx", default="", help="Optional partial_img256_idx.parquet")
     ap.add_argument("--svg2drawing", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--steps", type=int, default=20000)
@@ -474,6 +510,11 @@ def main():
         img_store = Img256Store(args.img_bin, args.img_idx)
         if is_main:
             print(f"Loaded Img256Store: {len(img_store.index):,} original 256x256 paintings", flush=True)
+    canvas_store = None
+    if args.canvas_bin and args.canvas_idx and Path(args.canvas_bin).exists() and Path(args.canvas_idx).exists():
+        canvas_store = Img256Store(args.canvas_bin, args.canvas_idx)
+        if is_main:
+            print(f"Loaded CanvasStore (Pass-2 Residual Refiner): {len(canvas_store.index):,} partial canvases", flush=True)
 
     # Stream Parquet batches per DDP rank (avoids PyArrow 2GB string offset overflow & keeps RAM low)
     t0 = time.perf_counter()
@@ -525,11 +566,11 @@ def main():
         print(f"Frozen SigLIP 2: {sig_ckpt} -> {img_size}x{img_size} ({g_side}x{g_side} = {img_patches} patches)", flush=True)
 
     train_ds = PaintingDataset(
-        train_rows, img_store=img_store, max_seq_len=args.max_seq_len, img_size=img_size,
+        train_rows, img_store=img_store, canvas_store=canvas_store, max_seq_len=args.max_seq_len, img_size=img_size,
         augment=True, img_drop=args.img_drop, cfg_drop=args.cfg_drop, detail_weight=args.detail_weight,
     )
     val_ds = PaintingDataset(
-        val_rows, img_store=img_store, max_seq_len=args.max_seq_len, img_size=img_size,
+        val_rows, img_store=img_store, canvas_store=canvas_store, max_seq_len=args.max_seq_len, img_size=img_size,
         augment=False, img_drop=0.0, cfg_drop=0.0, detail_weight=1.0,
     ) if is_main else None
     collate = make_collate_fn(args.max_seq_len)
@@ -542,6 +583,8 @@ def main():
         num_workers=1, pin_memory=True, collate_fn=collate,
     ) if is_main else None
 
+    fpn_in_ch = 9 if canvas_store is not None else 3
+    use_fpn = bool(args.use_pixel_fpn or (canvas_store is not None))
     cfg = PaintGPTConfig(
         max_seq_len=args.max_seq_len,
         d_model=args.d_model,
@@ -549,7 +592,8 @@ def main():
         n_heads=args.n_heads,
         d_ff=args.d_ff,
         img_patches=img_patches,
-        use_pixel_fpn=bool(args.use_pixel_fpn),
+        use_pixel_fpn=use_fpn,
+        fpn_in_ch=fpn_in_ch,
         dropout=0.08,
     )
     raw_model = PaintGPT(cfg).to(device)
@@ -582,6 +626,7 @@ def main():
         ck = torch.load(args.init_ckpt, map_location=device, weights_only=False)
         old_p = ck["model"]["img_pos"].shape[1] if "img_pos" in ck["model"] else img_patches
         sd_init = interpolate_img_pos_state_dict(ck["model"], img_patches)
+        sd_init = adapt_fpn_state_dict(sd_init, fpn_in_ch)
         missing, unexpected = raw_model.load_state_dict(sd_init, strict=False)
         bad_missing = [k for k in missing if not (k.startswith("pixel_fpn.") or k == "fpn_scale")]
         if bad_missing or unexpected:
@@ -631,10 +676,10 @@ def main():
         step_loss = 0.0
         for acc_i in range(args.grad_accum):
             try:
-                x, w, caps, pix, has_img = next(train_iter)
+                x, w, caps, pix, fpn_pix, has_img = next(train_iter)
             except StopIteration:
                 train_iter = iter(train_loader)
-                x, w, caps, pix, has_img = next(train_iter)
+                x, w, caps, pix, fpn_pix, has_img = next(train_iter)
 
             x = x.to(device, non_blocking=True)
             inp, tgt = x[:, :-1], x[:, 1:]
@@ -642,7 +687,7 @@ def main():
             t_feats, t_mask = encode_texts(sig_proc, text_encoder, caps, device)
             if img_store is not None:
                 i_feats, i_mask = encode_images(vision_encoder, pix, has_img, device, amp_dtype)
-                pix_dev = pix.to(device, non_blocking=True) if cfg.use_pixel_fpn else None
+                pix_dev = fpn_pix.to(device, non_blocking=True) if cfg.use_pixel_fpn else None
             else:
                 i_feats, i_mask, pix_dev = None, None, None
 
@@ -677,13 +722,13 @@ def main():
                 raw_model.eval()
                 val_plan_losses, val_text_losses = [], []
                 with torch.inference_mode():
-                    for vx, _vw, vcaps, vpix, vhas in val_loader:
+                    for vx, _vw, vcaps, vpix, vfpn_pix, vhas in val_loader:
                         vx = vx.to(device, non_blocking=True)
                         vf, vm = encode_texts(sig_proc, text_encoder, vcaps, device)
                         with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=torch.cuda.is_available()):
                             if img_store is not None:
                                 vif, vim = encode_images(vision_encoder, vpix, vhas, device, amp_dtype)
-                                vpix_dev = vpix.to(device, non_blocking=True) if cfg.use_pixel_fpn else None
+                                vpix_dev = vfpn_pix.to(device, non_blocking=True) if cfg.use_pixel_fpn else None
                                 _, vl_p = raw_model(
                                     vx[:, :-1], vf, text_mask=vm, img_feats=vif, img_mask=vim,
                                     pixel_values=vpix_dev, targets=vx[:, 1:],
@@ -715,7 +760,8 @@ def main():
 
                 if step % args.sample_every == 0 or step == args.steps:
                     s_stats = sample_and_eval_dual(
-                        raw_model, sig_proc, sig_model, val_rows, img_store, args.svg2drawing, out_dir, step, device, amp_dtype
+                        raw_model, sig_proc, sig_model, val_rows, img_store, args.svg2drawing, out_dir, step, device, amp_dtype,
+                        canvas_store=canvas_store,
                     )
                     rec.update(s_stats)
                     print(f"SAMPLES step {step}/{args.steps} | {json.dumps(s_stats)}", flush=True)

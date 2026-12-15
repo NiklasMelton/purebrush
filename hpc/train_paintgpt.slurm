@@ -47,6 +47,8 @@ SIGLIP_CKPT=${SIGLIP_CKPT:-google/siglip2-so400m-patch14-224}
 INIT_CKPT=${INIT_CKPT:-}
 USE_PIXEL_FPN=${USE_PIXEL_FPN:-0}
 DETAIL_WEIGHT=${DETAIL_WEIGHT:-1.0}
+CANVAS_BIN=${CANVAS_BIN:-}
+CANVAS_IDX=${CANVAS_IDX:-}
 STOP_V100_JOB=${STOP_V100_JOB:-}
 EARLY_STOP_PATIENCE=${EARLY_STOP_PATIENCE:-0}
 EARLY_STOP_MIN_DELTA=${EARLY_STOP_MIN_DELTA:-0.001}
@@ -107,6 +109,9 @@ if [[ "${USE_PIXEL_FPN:-0}" == "1" ]]; then
 fi
 if [[ -n "${DETAIL_WEIGHT:-}" && "${DETAIL_WEIGHT}" != "1.0" ]]; then
   EXTRA_ARGS+=(--detail-weight "$DETAIL_WEIGHT")
+fi
+if [[ -n "${CANVAS_BIN:-}" && -f "$CANVAS_BIN" && -n "${CANVAS_IDX:-}" && -f "$CANVAS_IDX" ]]; then
+  EXTRA_ARGS+=(--canvas-bin "$CANVAS_BIN" --canvas-idx "$CANVAS_IDX")
 fi
 if [[ "${EARLY_STOP_PATIENCE:-0}" != "0" ]]; then
   EXTRA_ARGS+=(--early-stop-patience "$EARLY_STOP_PATIENCE" --early-stop-min-delta "$EARLY_STOP_MIN_DELTA" --early-stop-min-step "$EARLY_STOP_MIN_STEP")

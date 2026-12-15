@@ -40,6 +40,24 @@ def interpolate_img_pos_state_dict(state_dict, target_patches: int):
     return sd
 
 
+def adapt_fpn_state_dict(state_dict, target_in_ch: int):
+    """Expand pixel_fpn.s1.0.weight from 3 -> 9 channels when warm-starting Pass-2 Residual Refiner from Pass-1."""
+    k = "pixel_fpn.s1.0.weight"
+    if k not in state_dict:
+        return state_dict
+    w = state_dict[k]
+    if w.shape[1] == target_in_ch:
+        return state_dict
+    if w.shape[1] == 3 and target_in_ch == 9:
+        out = torch.empty((w.shape[0], 9, w.shape[2], w.shape[3]), dtype=w.dtype, device=w.device)
+        out[:, :3] = w
+        nn.init.normal_(out[:, 3:], mean=0.0, std=0.005)
+        sd = dict(state_dict)
+        sd[k] = out
+        return sd
+    raise ValueError(f"Unsupported fpn_in_ch adaptation: {w.shape[1]} -> {target_in_ch}")
+
+
 @dataclass
 class PaintGPTConfig:
     vocab_size: int = VOCAB_SIZE
@@ -52,6 +70,7 @@ class PaintGPTConfig:
     img_dim: int = 1152
     img_patches: int = 256   # 16x16 or 27x27 (729) SigLIP 2 spatial grid
     use_pixel_fpn: bool = False  # Trainable multi-scale pixel Conv/FPN fused into the spatial grid
+    fpn_in_ch: int = 3       # 3 for Pass 1 (Target RGB), 9 for Pass-2 Refiner ([Target, Canvas, Target-Canvas])
     dropout: float = 0.05
 
 
@@ -78,10 +97,10 @@ class PixelFPNStem(nn.Module):
       spatial token lattice to supply pixel-accurate edge/color cues alongside frozen SigLIP 2.
     """
 
-    def __init__(self, d_model=768, grid=27):
+    def __init__(self, in_ch=3, d_model=768, grid=27):
         super().__init__()
         self.grid = int(grid)
-        self.s1 = nn.Sequential(nn.Conv2d(3, 64, 3, stride=2, padding=1, bias=False), ResConvBlock(64))
+        self.s1 = nn.Sequential(nn.Conv2d(in_ch, 64, 3, stride=2, padding=1, bias=False), ResConvBlock(64))
         self.s2 = nn.Sequential(nn.Conv2d(64, 128, 3, stride=2, padding=1, bias=False), ResConvBlock(128))
         self.s3 = nn.Sequential(nn.Conv2d(128, 256, 3, stride=2, padding=1, bias=False), ResConvBlock(256))
         self.s4 = nn.Sequential(nn.Conv2d(256, 384, 3, stride=2, padding=1, bias=False), ResConvBlock(384))
@@ -249,7 +268,7 @@ class PaintGPT(nn.Module):
         self.mod_img = nn.Parameter(torch.zeros(1, 1, cfg.d_model))
         if cfg.use_pixel_fpn:
             g_side = int(round(math.sqrt(cfg.img_patches)))
-            self.pixel_fpn = PixelFPNStem(d_model=cfg.d_model, grid=g_side)
+            self.pixel_fpn = PixelFPNStem(in_ch=cfg.fpn_in_ch, d_model=cfg.d_model, grid=g_side)
             self.fpn_scale = nn.Parameter(torch.tensor(0.10))
         else:
             self.pixel_fpn = None
