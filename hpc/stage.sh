@@ -20,6 +20,7 @@ rsync -az -e "ssh ${SSH_OPTS[*]}" \
   "$REPO_ROOT/paintgpt" \
   "$REPO_ROOT/data_pipeline" \
   "$REPO_ROOT/hpc" \
+  "$REPO_ROOT/eval" \
   "$MILL_HOST:$REMOTE_SRC/"
 
 echo "$REMOTE_SRC"

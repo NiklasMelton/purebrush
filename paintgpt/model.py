@@ -308,22 +308,47 @@ class PaintGPT(nn.Module):
             self.rope_cos, self.rope_sin = cos, sin
         return self.rope_cos[offset : offset + seq_len], self.rope_sin[offset : offset + seq_len]
 
-    def _build_ctx(self, text_feats, text_mask=None, img_feats=None, img_mask=None, pixel_values=None, dtype=torch.bfloat16):
-        ctx_t = self.text_proj(text_feats.to(dtype)) + self.mod_text.to(dtype)
-        if text_mask is None:
-            text_mask = torch.ones((text_feats.shape[0], text_feats.shape[1]), dtype=torch.bool, device=text_feats.device)
-        if img_feats is None:
-            return ctx_t, text_mask
-        ctx_i = self.img_proj(img_feats.to(dtype)) + self.img_pos[:, : img_feats.shape[1], :].to(dtype) + self.mod_img.to(dtype)
-        if img_mask is None:
-            img_mask = torch.ones((img_feats.shape[0], img_feats.shape[1]), dtype=torch.bool, device=img_feats.device)
-        if self.pixel_fpn is not None and pixel_values is not None:
-            fpn_toks = self.pixel_fpn(pixel_values.to(dtype))
-            fpn_toks = fpn_toks * img_mask.unsqueeze(-1).to(fpn_toks.dtype)
-            ctx_i = ctx_i + self.fpn_scale.to(dtype) * fpn_toks
-        ctx = torch.cat([ctx_i, ctx_t], dim=1)
-        mask = torch.cat([img_mask, text_mask], dim=1)
-        return ctx, mask
+    def _build_ctx(self, text_feats=None, text_mask=None, img_feats=None, img_mask=None, pixel_values=None, dtype=torch.bfloat16):
+        parts_ctx = []
+        parts_mask = []
+
+        # Visual spatial stream: supports SigLIP+FPN, SigLIP-only, OR FPN-only (img_feats is None)
+        has_img_feats = img_feats is not None
+        has_fpn = (self.pixel_fpn is not None and pixel_values is not None)
+        if has_img_feats or has_fpn:
+            if has_img_feats:
+                B_i, N_i = img_feats.shape[0], img_feats.shape[1]
+                dev_i = img_feats.device
+                if img_mask is None:
+                    img_mask = torch.ones((B_i, N_i), dtype=torch.bool, device=dev_i)
+                ctx_i = self.img_proj(img_feats.to(dtype)) + self.img_pos[:, :N_i, :].to(dtype) + self.mod_img.to(dtype)
+                if has_fpn:
+                    fpn_toks = self.pixel_fpn(pixel_values.to(dtype))
+                    fpn_toks = fpn_toks * img_mask.unsqueeze(-1).to(fpn_toks.dtype)
+                    ctx_i = ctx_i + self.fpn_scale.to(dtype) * fpn_toks
+            else:
+                fpn_toks = self.pixel_fpn(pixel_values.to(dtype))
+                B_i, N_i = fpn_toks.shape[0], fpn_toks.shape[1]
+                dev_i = fpn_toks.device
+                if img_mask is None:
+                    img_mask = torch.ones((B_i, N_i), dtype=torch.bool, device=dev_i)
+                ctx_i = fpn_toks + self.img_pos[:, :N_i, :].to(dtype) + self.mod_img.to(dtype)
+                ctx_i = ctx_i * img_mask.unsqueeze(-1).to(dtype)
+            parts_ctx.append(ctx_i)
+            parts_mask.append(img_mask)
+
+        if text_feats is not None:
+            ctx_t = self.text_proj(text_feats.to(dtype)) + self.mod_text.to(dtype)
+            if text_mask is None:
+                text_mask = torch.ones((text_feats.shape[0], text_feats.shape[1]), dtype=torch.bool, device=text_feats.device)
+            parts_ctx.append(ctx_t)
+            parts_mask.append(text_mask)
+
+        if not parts_ctx:
+            raise ValueError("_build_ctx requires at least one of text_feats, img_feats, or pixel_values")
+        if len(parts_ctx) == 1:
+            return parts_ctx[0], parts_mask[0]
+        return torch.cat(parts_ctx, dim=1), torch.cat(parts_mask, dim=1)
 
     def forward(self, idx, text_feats, text_mask=None, img_feats=None, img_mask=None, pixel_values=None, targets=None, loss_weights=None):
         B, T = idx.shape

@@ -1,0 +1,78 @@
+{
+  "version": "1.0",
+  "description": "Frozen unseen minimal-pair prompt suite for Gate G1 (Planner) and end-to-end PaintGPT evaluation. Tests color binding, spatial placement, count/multiplicity, small focal object presence, and subject swaps.",
+  "pairs": [
+    {
+      "pair_id": "color_boat",
+      "category": "color_binding",
+      "a": {"slug": "mp_red_sailboat", "prompt": "A small red sailboat on a calm blue mountain lake at dawn."},
+      "b": {"slug": "mp_yellow_sailboat", "prompt": "A small yellow sailboat on a calm blue mountain lake at dawn."}
+    },
+    {
+      "pair_id": "color_roof",
+      "category": "color_binding",
+      "a": {"slug": "mp_blue_cottage", "prompt": "A stone cottage with a bright blue roof beside a winding dirt path."},
+      "b": {"slug": "mp_red_cottage", "prompt": "A stone cottage with a bright red roof beside a winding dirt path."}
+    },
+    {
+      "pair_id": "color_flower",
+      "category": "color_binding",
+      "a": {"slug": "mp_yellow_tulips", "prompt": "A glass pitcher holding yellow tulips on a dark wooden table."},
+      "b": {"slug": "mp_purple_tulips", "prompt": "A glass pitcher holding purple tulips on a dark wooden table."}
+    },
+    {
+      "pair_id": "spatial_lr",
+      "category": "spatial_binding",
+      "a": {"slug": "mp_tree_left_house_right", "prompt": "A tall pine tree on the left and a white farmhouse on the right in a green meadow."},
+      "b": {"slug": "mp_house_left_tree_right", "prompt": "A white farmhouse on the left and a tall pine tree on the right in a green meadow."}
+    },
+    {
+      "pair_id": "spatial_moon",
+      "category": "spatial_binding",
+      "a": {"slug": "mp_moon_left_lighthouse", "prompt": "A white lighthouse on a dark cliff with a golden crescent moon in the upper left sky."},
+      "b": {"slug": "mp_moon_right_lighthouse", "prompt": "A white lighthouse on a dark cliff with a golden crescent moon in the upper right sky."}
+    },
+    {
+      "pair_id": "focal_presence_bird",
+      "category": "focal_object",
+      "a": {"slug": "mp_branch_with_robin", "prompt": "A small red-breasted robin perched on a snowy oak branch at sunrise."},
+      "b": {"slug": "mp_branch_empty", "prompt": "An empty snowy oak branch against a soft pastel sunrise sky."}
+    },
+    {
+      "pair_id": "focal_presence_lantern",
+      "category": "focal_object",
+      "a": {"slug": "mp_bridge_with_lantern", "prompt": "An arched stone bridge over a misty river with a glowing orange lantern hanging from the center."},
+      "b": {"slug": "mp_bridge_no_lantern", "prompt": "An arched stone bridge over a misty river at twilight with no lights."}
+    },
+    {
+      "pair_id": "focal_presence_cat",
+      "category": "focal_object",
+      "a": {"slug": "mp_window_with_cat", "prompt": "A sunlit wooden windowsill with a black cat sitting beside a terracotta pot."},
+      "b": {"slug": "mp_window_no_cat", "prompt": "A sunlit wooden windowsill with a single terracotta pot and green leaves."}
+    },
+    {
+      "pair_id": "count_balloon",
+      "category": "count",
+      "a": {"slug": "mp_one_balloon", "prompt": "A single striped hot air balloon floating above golden autumn hills."},
+      "b": {"slug": "mp_three_balloons", "prompt": "Three colorful hot air balloons floating above golden autumn hills."}
+    },
+    {
+      "pair_id": "subject_swap_animal",
+      "category": "subject_swap",
+      "a": {"slug": "mp_fox_snow", "prompt": "A red fox sitting in a quiet snowy birch forest at golden hour."},
+      "b": {"slug": "mp_owl_snow", "prompt": "A snowy white owl perched in a quiet snowy birch forest at golden hour."}
+    },
+    {
+      "pair_id": "subject_swap_still_life",
+      "category": "subject_swap",
+      "a": {"slug": "mp_copper_teapot", "prompt": "A gleaming copper teapot beside two fresh lemons on a linen cloth."},
+      "b": {"slug": "mp_blue_vase", "prompt": "A glazed blue ceramic vase beside two fresh lemons on a linen cloth."}
+    },
+    {
+      "pair_id": "lighting_time",
+      "category": "lighting_mood",
+      "a": {"slug": "mp_harbor_noon", "prompt": "Wooden fishing boats moored in a sunlit harbor under a bright midday sky."},
+      "b": {"slug": "mp_harbor_night", "prompt": "Wooden fishing boats moored in a dark harbor under a starry night sky with warm dock lights."}
+    }
+  ]
+}

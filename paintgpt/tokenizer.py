@@ -50,6 +50,7 @@ DELTA_MAX = 100                         # -100..+100 half-units -> [-50.0, +50.0
 DX_BASE = Y_BASE + (GRID_MAX + 1)       # 4535..4735 (201 tokens)
 DY_BASE = DX_BASE + (2 * DELTA_MAX + 1) # 4736..4936 (201 tokens)
 STROKE_END = DY_BASE + (2 * DELTA_MAX + 1)  # 4937
+PRESS_FULL_UNTAPERED = STROKE_END + 1       # 4938 (explicit pressure=[1.0]*N, untapered)
 
 MAX_FILL_VERTS = 24
 VOCAB_SIZE = 4992    # padded to multiple of 64
@@ -412,8 +413,12 @@ def encode_drawing(
             soft_t = SOFT_BASE + nearest_bucket(float(s.get("softness", 0.0)), SOFT_BUCKETS)
             opac_t = OPAC_BASE + nearest_bucket(float(s.get("opacity", 1.0)), OPAC_BUCKETS)
             press_arr = s.get("pressure")
-            p_val = float(np.mean(press_arr)) if press_arr else 1.0
-            press_t = PRESS_BASE + nearest_bucket(p_val, PRESS_BUCKETS)
+            if press_arr:
+                p_val = float(np.mean(press_arr))
+                p_idx = nearest_bucket(p_val, PRESS_BUCKETS)
+                press_t = PRESS_FULL_UNTAPERED if p_idx == 0 else (PRESS_BASE + p_idx)
+            else:
+                press_t = PRESS_BASE  # omitted pressure -> natural taper in drawing.js
             chunk.extend([CURVED, WEIGHT_BASE + w_idx, c_t, soft_t, opac_t, press_t])
             chunk.extend(encode_points_rel(pts_q, subdivide_long=False, max_pts=4))
             chunk.append(STROKE_END)
@@ -518,7 +523,13 @@ def decode_tokens(tokens):
             c0 = decode_color_token(tokens[i + 2])
             soft = SOFT_BUCKETS[max(0, min(len(SOFT_BUCKETS) - 1, int(tokens[i + 3]) - SOFT_BASE))]
             opac = OPAC_BUCKETS[max(0, min(len(OPAC_BUCKETS) - 1, int(tokens[i + 4]) - OPAC_BASE))]
-            press = PRESS_BUCKETS[max(0, min(len(PRESS_BUCKETS) - 1, int(tokens[i + 5]) - PRESS_BASE))]
+            press_tok = int(tokens[i + 5])
+            if press_tok == PRESS_FULL_UNTAPERED:
+                has_press, press = True, 1.0
+            else:
+                p_idx = max(0, min(len(PRESS_BUCKETS) - 1, press_tok - PRESS_BASE))
+                press = PRESS_BUCKETS[p_idx]
+                has_press = (p_idx > 0)
             pts, i = _decode_rel_points(tokens, i + 6, n)
             if len(pts) >= 2:
                 st = {"brush": "curved", "color": c0, "weight": w, "points": pts, "layer": cur_layer}
@@ -526,7 +537,7 @@ def decode_tokens(tokens):
                     st["softness"] = soft
                 if opac < 1.0:
                     st["opacity"] = opac
-                if press < 1.0:
+                if has_press:
                     st["pressure"] = [press] * len(pts)
                 strokes.append(st)
             continue
@@ -562,7 +573,7 @@ class GrammarStateMachine:
         if s == "CURVED_OPAC":
             return [(OPAC_BASE, OPAC_BASE + len(OPAC_BUCKETS) - 1)]
         if s == "CURVED_PRESS":
-            return [(PRESS_BASE, PRESS_BASE + len(PRESS_BUCKETS) - 1)]
+            return [(PRESS_BASE, PRESS_BASE + len(PRESS_BUCKETS) - 1), (PRESS_FULL_UNTAPERED, PRESS_FULL_UNTAPERED)]
         if s == "NEED_X0":
             return [(X_BASE, X_BASE + GRID_MAX)]
         if s == "NEED_Y0":
