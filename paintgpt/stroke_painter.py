@@ -172,12 +172,12 @@ class ConditionalVertexSlotDecoder(nn.Module):
         self.fpn_v_proj = nn.Linear(d_global, d_local, bias=False)
         self.vx_emb = nn.Embedding(201, d_local)
         self.vy_emb = nn.Embedding(201, d_local)
-        self.dx_cond_emb = nn.Embedding(201, d_local)
+        self.dx_cond_emb = nn.Embedding(401, d_local)
         self.slot_emb = nn.Parameter(torch.zeros(1, max_verts, d_local))
         self.blocks = nn.ModuleList([LocalVertexBlock(d_local, n_heads, dropout=dropout) for _ in range(n_layers)])
         self.norm = RMSNorm(d_local)
-        self.head_dx = nn.Linear(d_local, 201)
-        self.head_dy = nn.Linear(d_local, 201)
+        self.head_dx = nn.Linear(d_local, 401)
+        self.head_dy = nn.Linear(d_local, 401)
         nn.init.normal_(self.slot_emb, mean=0.0, std=0.02)
 
     def _encode_seq(self, h_cond, in_vx, in_vy, fpn_v=None):
@@ -224,8 +224,8 @@ class ConditionalVertexSlotDecoder(nn.Module):
                     dy_idx = ly.argmax(dim=-1)
                 else:
                     dy_idx = torch.multinomial(F.softmax(ly / temperature, dim=-1), 1).squeeze(-1)
-            vx[:, k] = (vx[:, k - 1] + (dx_idx - 100)).clamp(0, 200)
-            vy[:, k] = (vy[:, k - 1] + (dy_idx - 100)).clamp(0, 200)
+            vx[:, k] = (vx[:, k - 1] + (dx_idx - 200)).clamp(0, 200)
+            vy[:, k] = (vy[:, k - 1] + (dy_idx - 200)).clamp(0, 200)
         return vx, vy
 
 
@@ -412,8 +412,8 @@ class StrokePainter(nn.Module):
             tx = batch["verts_x"][not_eos]  # (N, V)
             ty = batch["verts_y"][not_eos]
             nv_sel = batch["nv"][not_eos]   # (N,)
-            tgt_dx = (tx[:, 1:] - tx[:, :-1] + 100).clamp(0, 200)
-            tgt_dy = (ty[:, 1:] - ty[:, :-1] + 100).clamp(0, 200)
+            tgt_dx = (tx[:, 1:] - tx[:, :-1] + 200).clamp(0, 400)
+            tgt_dy = (ty[:, 1:] - ty[:, :-1] + 200).clamp(0, 400)
             dx_logits, dy_logits = self.vertex_decoder(h_sel + cond_attr, tx[:, :-1], ty[:, :-1], tgt_dx, fpn_v=fpn_v_sel)
             L = tgt_dx.shape[1]
             slot_idx = torch.arange(1, L + 1, device=device).unsqueeze(0)
