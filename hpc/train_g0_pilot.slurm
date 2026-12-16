@@ -29,6 +29,7 @@ GRAD_ACCUM=${GRAD_ACCUM:-2}
 LR=${LR:-4e-4}
 DETAIL_WEIGHT=${DETAIL_WEIGHT:-1.25}
 N_VIS_LAYERS=${N_VIS_LAYERS:-0}
+CLOSED_LOOP=${CLOSED_LOOP:-0}
 AE_CKPT=${AE_CKPT:-}
 CANVAS_BIN=${CANVAS_BIN:-}
 CANVAS_IDX=${CANVAS_IDX:-}
@@ -56,6 +57,9 @@ if [[ -n "$AE_CKPT" && -f "$AE_CKPT" ]]; then
 fi
 if [[ -n "$CANVAS_BIN" && -f "$CANVAS_BIN" && -n "$CANVAS_IDX" && -f "$CANVAS_IDX" ]]; then
   EXTRA+=(--canvas-bin "$CANVAS_BIN" --canvas-idx "$CANVAS_IDX")
+fi
+if [[ "$CLOSED_LOOP" == "1" ]]; then
+  EXTRA+=(--closed-loop --chunk-strokes 64 --n-passes 5)
 fi
 
 run torchrun --standalone --nproc_per_node="$NGPUS" \

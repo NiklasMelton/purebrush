@@ -42,7 +42,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from paintgpt.latent_ae import LatentAE, LatentAEConfig  # noqa: E402
 from paintgpt.model import PaintGPT, PaintGPTConfig  # noqa: E402
 from paintgpt.stroke_codec import (  # noqa: E402
+    PRIM_CURVED,
     PRIM_EOS,
+    PRIM_FILL_FLAT,
+    PRIM_FILL_GRAD,
     doc_to_stroke_records,
     encode_drawing_balanced_lite,
     stroke_records_to_v3_tokens,
@@ -50,9 +53,12 @@ from paintgpt.stroke_codec import (  # noqa: E402
 from paintgpt.stroke_painter import StrokePainter, StrokePainterConfig  # noqa: E402
 from paintgpt.tokenizer import (  # noqa: E402
     BOS,
+    COLOR_BASE,
     EOS,
     PAD,
+    WEIGHT_LIST,
     apply_image_augmentation,
+    decode_color_token,
     decode_tokens,
 )
 
@@ -75,6 +81,30 @@ def make_blank_canvas(size=256):
     return c
 
 
+def fast_rasterize_records_pil(records, size=256):
+    """Fast ~1.5ms PIL approximation of drawing.js canvas for closed-loop residual passes."""
+    im = Image.new("RGB", (size, size), (255, 253, 246))
+    if not records:
+        return im
+    draw = ImageDraw.Draw(im)
+    scale = size / 200.0
+    for r in records:
+        prim = int(r["prim"])
+        if prim == PRIM_EOS:
+            break
+        hex_c = decode_color_token(COLOR_BASE + int(r["color0"]))
+        rgb = (int(hex_c[1:3], 16), int(hex_c[3:5], 16), int(hex_c[5:7], 16))
+        pts = [(p[0] * scale, p[1] * scale) for p in r["verts_xy"]]
+        if prim in (PRIM_FILL_FLAT, PRIM_FILL_GRAD):
+            if len(pts) >= 3:
+                draw.polygon(pts, fill=rgb)
+        elif prim == PRIM_CURVED:
+            if len(pts) >= 2:
+                w = max(1, int(round(WEIGHT_LIST[int(r["weight_idx"])] * (size / 100.0))))
+                draw.line(pts, fill=rgb, width=w, joint="curve")
+    return im
+
+
 class PainterDataset(Dataset):
     def __init__(
         self,
@@ -89,6 +119,8 @@ class PainterDataset(Dataset):
         max_verts=24,
         max_seq_len=3200,
         detail_weight=2.5,
+        closed_loop=False,
+        chunk_strokes=64,
         augment=True,
     ):
         self.rows = rows
@@ -102,6 +134,8 @@ class PainterDataset(Dataset):
         self.max_verts = max_verts
         self.max_seq_len = max_seq_len
         self.detail_weight = detail_weight
+        self.closed_loop = closed_loop
+        self.chunk_strokes = chunk_strokes
         self.augment = augment
         self._fd = None
         self._cfd = None
@@ -136,9 +170,9 @@ class PainterDataset(Dataset):
             c_im = Image.open(io.BytesIO(os.pread(cfd, cl, co))).convert("RGB")
 
         if self.arch == "stroke":
-            recs, _, aug_info = doc_to_stroke_records(
+            all_recs, _, aug_info = doc_to_stroke_records(
                 doc,
-                max_strokes=self.max_strokes - 1,  # reserve 1 slot for EOS
+                max_strokes=319,
                 max_fill_verts=self.max_verts,
                 rng=rng,
                 augment=self.augment,
@@ -150,8 +184,21 @@ class PainterDataset(Dataset):
                 if c_im is not None:
                     c_im = apply_image_augmentation(c_im, aug_info)
 
-            # Pack fixed-shape tensors (T = max_strokes)
-            T = self.max_strokes
+            if self.closed_loop:
+                # Pick random pass boundary k (25% blank Pass 1, 75% intermediate canvas C_k -> next chunk_strokes)
+                if len(all_recs) <= self.chunk_strokes or (rng is not None and float(rng.random()) < 0.25):
+                    k = 0
+                else:
+                    max_k = max(1, len(all_recs) - 16)
+                    k = int(rng.integers(1, max_k + 1)) if rng is not None else 0
+                c_im = fast_rasterize_records_pil(all_recs[:k], size=256) if k > 0 else None
+                recs = all_recs[k : k + self.chunk_strokes]
+                T = self.chunk_strokes + 1
+            else:
+                recs = all_recs[: self.max_strokes - 1]
+                T = self.max_strokes
+
+            # Pack fixed-shape tensors (T)
             V = self.max_verts
             prim = np.full(T, PRIM_EOS, dtype=np.int64)
             layer = np.zeros(T, dtype=np.int64)
@@ -325,7 +372,7 @@ def count_focal_and_l2(doc):
 
 
 @torch.inference_mode()
-def evaluate_painter(model, arch, val_rows, img_bin, img_idx_map, svg2drawing, out_jpg, device, amp_dtype, n_eval=24):
+def evaluate_painter(model, arch, val_rows, img_bin, img_idx_map, svg2drawing, out_jpg, device, amp_dtype, n_eval=24, closed_loop=False, chunk_strokes=64, n_passes=5):
     model.eval()
     # Balanced half dense_s12, half stage3
     dense_r = [r for r in val_rows if r[1] in DENSE_S12_SOURCES][: n_eval // 2]
@@ -333,24 +380,39 @@ def evaluate_painter(model, arch, val_rows, img_bin, img_idx_map, svg2drawing, o
     sel = dense_r + s3_r
 
     fd = os.open(img_bin, os.O_RDONLY)
-    tgts_pil, pix9_list, gt_docs, regimes = [], [], [], []
+    tgts_pil, tgts_norm, gt_docs, regimes = [], [], [], []
     blank = make_blank_canvas(256)
     try:
         for rid, src, dj in sel:
             off, length = img_idx_map[rid]
             im = Image.open(io.BytesIO(os.pread(fd, length, off))).convert("RGB")
             tgts_pil.append(im.resize((256, 256), Image.Resampling.LANCZOS))
-            t = pil_to_norm_tensor(im, 256)
-            pix9_list.append(torch.cat([t, blank, t - blank], dim=0))
+            tgts_norm.append(pil_to_norm_tensor(im, 256))
             gt_docs.append(json.loads(dj))
             regimes.append("dense_s12" if src in DENSE_S12_SOURCES else "stage3")
     finally:
         os.close(fd)
 
-    pix9 = torch.stack(pix9_list, dim=0).to(device)
     t0 = time.perf_counter()
     pred_docs = []
-    if arch == "stroke":
+    if arch == "stroke" and closed_loop:
+        # Closed-loop multi-pass residual generation: [Target, C_{p-1}, Target - C_{p-1}] -> chunk_strokes per pass
+        acc_recs = [[] for _ in range(len(sel))]
+        canvs = [blank.clone() for _ in range(len(sel))]
+        for p_idx in range(n_passes):
+            pix9 = torch.stack([torch.cat([tgts_norm[j], canvs[j], tgts_norm[j] - canvs[j]], dim=0) for j in range(len(sel))], dim=0).to(device)
+            for i in range(0, len(sel), 8):
+                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
+                    recs_b = model.generate_strokes(pix9[i : i + 8], max_strokes=chunk_strokes, temperature=0.50)
+                for off_j, recs in enumerate(recs_b):
+                    j = i + off_j
+                    acc_recs[j].extend(recs)
+                    canvs[j] = pil_to_norm_tensor(fast_rasterize_records_pil(acc_recs[j], size=256), 256)
+        for recs in acc_recs:
+            toks = stroke_records_to_v3_tokens(recs[:320], max_fill_verts=24)
+            pred_docs.append(decode_tokens(toks))
+    elif arch == "stroke":
+        pix9 = torch.stack([torch.cat([t, blank, t - blank], dim=0) for t in tgts_norm], dim=0).to(device)
         for i in range(0, len(sel), 8):
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
                 recs_b = model.generate_strokes(pix9[i : i + 8], max_strokes=320, temperature=0.55)
@@ -358,6 +420,7 @@ def evaluate_painter(model, arch, val_rows, img_bin, img_idx_map, svg2drawing, o
                 toks = stroke_records_to_v3_tokens(recs, max_fill_verts=24)
                 pred_docs.append(decode_tokens(toks))
     else:
+        pix9 = torch.stack([torch.cat([t, blank, t - blank], dim=0) for t in tgts_norm], dim=0).to(device)
         for i in range(0, len(sel), 4):
             bs = min(4, len(sel) - i)
             dummy_txt = torch.zeros((bs, 1, model.cfg.text_dim), device=device, dtype=amp_dtype)
@@ -446,6 +509,9 @@ def main():
     ap.add_argument("--warmup", type=int, default=500)
     ap.add_argument("--detail-weight", type=float, default=2.5)
     ap.add_argument("--n-vis-layers", type=int, default=0, help="Global ViT encoder layers over 32x32 FPN tokens (e.g. 4 = +10M)")
+    ap.add_argument("--closed-loop", action="store_true", help="Closed-loop multi-pass residual stroke training/eval (64 strokes/pass)")
+    ap.add_argument("--chunk-strokes", type=int, default=64)
+    ap.add_argument("--n-passes", type=int, default=5)
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--workers", type=int, default=3)
@@ -505,7 +571,8 @@ def main():
     ds = PainterDataset(
         train_rows, args.img_bin, img_idx_map, arch=args.arch,
         canvas_bin=args.canvas_bin, canvas_idx_map=canvas_idx_map,
-        detail_weight=args.detail_weight, augment=True,
+        detail_weight=args.detail_weight, closed_loop=args.closed_loop,
+        chunk_strokes=args.chunk_strokes, augment=True,
     )
     sampler = DistributedSampler(ds, num_replicas=world_size, rank=rank, shuffle=True) if ddp else None
     loader = DataLoader(
@@ -629,6 +696,7 @@ def main():
                     metrics = evaluate_painter(
                         raw_model, args.arch, val_rows, args.img_bin, img_idx_map, args.svg2drawing,
                         out_dir / f"val_recon_step{step:06d}.jpg", device, amp_dtype, n_eval=24,
+                        closed_loop=args.closed_loop, chunk_strokes=args.chunk_strokes, n_passes=args.n_passes,
                     )
                     print(
                         f"step {step}/{args.steps} | VAL psnr={metrics['psnr_all']:.2f}dB "
