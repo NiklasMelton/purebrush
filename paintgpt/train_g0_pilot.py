@@ -184,15 +184,24 @@ class PainterDataset(Dataset):
                 if c_im is not None:
                     c_im = apply_image_augmentation(c_im, aug_info)
 
+            pass_id = 0
             if self.closed_loop:
-                # Pick random pass boundary k (25% blank Pass 1, 75% intermediate canvas C_k -> next chunk_strokes)
-                if len(all_recs) <= self.chunk_strokes or (rng is not None and float(rng.random()) < 0.25):
-                    k = 0
-                else:
-                    max_k = max(1, len(all_recs) - 16)
-                    k = int(rng.integers(1, max_k + 1)) if rng is not None else 0
-                c_im = fast_rasterize_records_pil(all_recs[:k], size=256) if k > 0 else None
-                recs = all_recs[k : k + self.chunk_strokes]
+                # Explicit 4-stage topological decomposition:
+                #   0: L0 base + washes (<=26)
+                #   1: L1 coarse silhouettes (first half of L1, <=56)
+                #   2: L1 focal polygons l1_res1/l1_res2 (second half of L1, <=64)
+                #   3: L2 detail/liner curves (<=96)
+                l0 = [r for r in all_recs if r["layer"] == 0]
+                l1 = [r for r in all_recs if r["layer"] == 1]
+                l2 = [r for r in all_recs if r["layer"] == 2]
+                mid_l1 = max(1, len(l1) // 2)
+                stages = [l0[:26], l1[:mid_l1][:self.chunk_strokes], l1[mid_l1:][:self.chunk_strokes], l2[:self.chunk_strokes]]
+                pass_id = int(rng.integers(0, 4)) if rng is not None else 0
+                prev_recs = []
+                for s_i in range(pass_id):
+                    prev_recs.extend(stages[s_i])
+                c_im = fast_rasterize_records_pil(prev_recs, size=256) if prev_recs else None
+                recs = stages[pass_id]
                 T = self.chunk_strokes + 1
             else:
                 recs = all_recs[: self.max_strokes - 1]
@@ -267,6 +276,7 @@ class PainterDataset(Dataset):
             return {
                 "tgt": tgt,
                 "canv": canv,
+                "pass_id": torch.tensor(pass_id, dtype=torch.long),
                 "prim": torch.from_numpy(prim),
                 "layer": torch.from_numpy(layer),
                 "dir_idx": torch.from_numpy(dir_idx),
@@ -396,14 +406,17 @@ def evaluate_painter(model, arch, val_rows, img_bin, img_idx_map, svg2drawing, o
     t0 = time.perf_counter()
     pred_docs = []
     if arch == "stroke" and closed_loop:
-        # Closed-loop multi-pass residual generation: [Target, C_{p-1}, Target - C_{p-1}] -> chunk_strokes per pass
+        # Explicit 4-stage closed-loop generation: Pass 0 (L0) -> Pass 1 (L1 coarse) -> Pass 2 (L1 focal) -> Pass 3 (L2)
         acc_recs = [[] for _ in range(len(sel))]
         canvs = [blank.clone() for _ in range(len(sel))]
-        for p_idx in range(n_passes):
+        stage_specs = [(0, 0, 26), (1, 1, chunk_strokes), (2, 1, chunk_strokes), (3, 2, chunk_strokes)]
+        for pid, flayer, max_s in stage_specs:
             pix9 = torch.stack([torch.cat([tgts_norm[j], canvs[j], tgts_norm[j] - canvs[j]], dim=0) for j in range(len(sel))], dim=0).to(device)
             for i in range(0, len(sel), 8):
                 with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
-                    recs_b = model.generate_strokes(pix9[i : i + 8], max_strokes=chunk_strokes, temperature=0.50)
+                    recs_b = model.generate_strokes(
+                        pix9[i : i + 8], max_strokes=max_s, temperature=0.50, pass_id=pid, force_layer=flayer
+                    )
                 for off_j, recs in enumerate(recs_b):
                     j = i + off_j
                     acc_recs[j].extend(recs)
@@ -655,8 +668,13 @@ def main():
 
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
                 if args.arch == "stroke":
-                    b_dev = {k: v.to(device, non_blocking=True) for k, v in batch.items() if k not in ("tgt", "canv")}
-                    loss, stats = (model.module.forward_loss(pix9, b_dev) if ddp else model.forward_loss(pix9, b_dev))
+                    b_dev = {k: v.to(device, non_blocking=True) for k, v in batch.items() if k not in ("tgt", "canv", "pass_id")}
+                    pid_b = batch["pass_id"].to(device, non_blocking=True) if args.closed_loop else None
+                    loss, stats = (
+                        model.module.forward_loss(pix9, b_dev, pass_id=pid_b)
+                        if ddp
+                        else model.forward_loss(pix9, b_dev, pass_id=pid_b)
+                    )
                 else:
                     toks = batch["tokens"].to(device, non_blocking=True)
                     _, loss = model(toks[:, :-1], text_feats=None, pixel_values=pix9, targets=toks[:, 1:])

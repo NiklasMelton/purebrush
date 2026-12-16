@@ -270,8 +270,9 @@ class StrokePainter(nn.Module):
         )
         self.vis_norm = RMSNorm(cfg.d_model) if cfg.n_vis_layers > 0 else nn.Identity()
 
-        # BOS stroke embedding + previous-stroke attribute & vertex summary embeddings
+        # BOS stroke embedding + optional 4-stage pass embedding + previous-stroke embeddings
         self.bos_emb = nn.Parameter(torch.zeros(1, 1, cfg.d_model))
+        self.pass_emb = nn.Embedding(4, cfg.d_model)
         self.prim_emb = nn.Embedding(4, cfg.d_model)
         self.layer_emb = nn.Embedding(3, cfg.d_model)
         self.dir_emb = nn.Embedding(5, cfg.d_model)
@@ -372,7 +373,7 @@ class StrokePainter(nn.Module):
         fpn_map = ctx.transpose(1, 2).reshape(B, self.cfg.d_model, G, G)
         return ctx, fpn_map
 
-    def forward_loss(self, pixel_values_9ch, batch):
+    def forward_loss(self, pixel_values_9ch, batch, pass_id=None):
         """
         Teacher-forced forward pass returning total loss & breakdown dict.
         batch keys (all (B, T) long except verts_x/y (B, T, V), valid (B, T) bool, weights (B, T) float):
@@ -383,8 +384,11 @@ class StrokePainter(nn.Module):
         dtype = self.bos_emb.dtype
 
         ctx, fpn_map = self._encode_visual(pixel_values_9ch, dtype)
+        if pass_id is not None:
+            p_e = self.pass_emb(pass_id.to(device)).to(dtype).unsqueeze(1)  # (B, 1, D)
+            ctx = ctx + p_e
 
-        # Shift right: input[0] = BOS, input[t] = stroke[t-1]
+        # Shift right: input[0] = BOS (+ pass_emb), input[t] = stroke[t-1]
         prev_emb = self._embed_stroke_attrs(
             batch["prim"][:, :-1], batch["layer"][:, :-1], batch["dir_idx"][:, :-1],
             batch["c0"][:, :-1], batch["c1"][:, :-1], batch["soft"][:, :-1],
@@ -392,7 +396,10 @@ class StrokePainter(nn.Module):
             batch["p_mag"][:, :-1], batch["ax"][:, :-1], batch["ay"][:, :-1],
             batch["nv"][:, :-1], geom6=batch["geom6"][:, :-1],
         )
-        x = torch.cat([self.bos_emb.expand(B, 1, -1).to(prev_emb.dtype), prev_emb], dim=1)
+        bos = self.bos_emb.expand(B, 1, -1).to(prev_emb.dtype)
+        if pass_id is not None:
+            bos = bos + self.pass_emb(pass_id.to(device)).to(prev_emb.dtype).unsqueeze(1)
+        x = torch.cat([bos, prev_emb], dim=1)
         cos, sin = self._get_rope(T, device)
 
         for blk in self.blocks:
@@ -485,12 +492,17 @@ class StrokePainter(nn.Module):
         return loss, stats
 
     @torch.inference_mode()
-    def generate_strokes(self, pixel_values_9ch, max_strokes=320, temperature=0.0):
+    def generate_strokes(self, pixel_values_9ch, max_strokes=320, temperature=0.0, pass_id=None, force_layer=None):
         """Fast static-KV-cache batch-B generation returning a list of canonical stroke record lists."""
         device = pixel_values_9ch.device
         dtype = self.bos_emb.dtype
         B = pixel_values_9ch.shape[0]
         ctx, fpn_map = self._encode_visual(pixel_values_9ch, dtype)
+        p_e = None
+        if pass_id is not None:
+            pid_t = torch.full((B,), int(pass_id), dtype=torch.long, device=device)
+            p_e = self.pass_emb(pid_t).to(dtype).unsqueeze(1)
+            ctx = ctx + p_e
 
         ctx_ks, ctx_vs = [], []
         for blk in self.blocks:
@@ -510,6 +522,8 @@ class StrokePainter(nn.Module):
             return torch.multinomial(probs, 1).squeeze(-1)
 
         cur_emb = self.bos_emb.expand(B, 1, -1).to(dtype)
+        if p_e is not None:
+            cur_emb = cur_emb + p_e
         finished = [False] * B
         out_records = [[] for _ in range(B)]
 
@@ -524,7 +538,10 @@ class StrokePainter(nn.Module):
             # Stage A: Autoregressive prim -> layer -> ax -> ay -> nv
             prim = _sample(self.head_prim(h), temperature * 0.6)
             h_l = h + self.prim_emb(prim)
-            layer = _sample(self.head_layer(h_l), temperature * 0.4)
+            if force_layer is not None:
+                layer = torch.full((B,), int(force_layer), dtype=torch.long, device=device)
+            else:
+                layer = _sample(self.head_layer(h_l), temperature * 0.4)
             h_ax = h_l + self.layer_emb(layer)
             ax = _sample(self.head_ax(h_ax), temperature)
             h_ay = h_ax + self.ax_emb(ax)
