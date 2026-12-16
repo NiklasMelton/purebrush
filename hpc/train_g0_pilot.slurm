@@ -28,6 +28,7 @@ BATCH_PER_GPU=${BATCH_PER_GPU:-16}
 GRAD_ACCUM=${GRAD_ACCUM:-2}
 LR=${LR:-4e-4}
 DETAIL_WEIGHT=${DETAIL_WEIGHT:-1.25}
+N_VIS_LAYERS=${N_VIS_LAYERS:-0}
 AE_CKPT=${AE_CKPT:-}
 CANVAS_BIN=${CANVAS_BIN:-}
 CANVAS_IDX=${CANVAS_IDX:-}
@@ -72,6 +73,7 @@ run torchrun --standalone --nproc_per_node="$NGPUS" \
   --grad-accum "$GRAD_ACCUM" \
   --lr "$LR" \
   --detail-weight "$DETAIL_WEIGHT" \
+  --n-vis-layers "$N_VIS_LAYERS" \
   --grad-checkpoint \
   --workers 3 \
   "${EXTRA[@]}"

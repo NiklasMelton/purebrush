@@ -31,6 +31,7 @@ class StrokePainterConfig:
     d_ff: int = 1368
     fpn_in_ch: int = 9
     fpn_grid: int = 32
+    n_vis_layers: int = 0   # Optional global ViT encoder layers over 32x32 FPN tokens (4L ≈ +10M from reserve)
     max_strokes: int = 320
     max_verts: int = 24
     local_d: int = 256
@@ -229,14 +230,45 @@ class ConditionalVertexSlotDecoder(nn.Module):
         return vx, vy
 
 
+class VisEncoderBlock(nn.Module):
+    """Bidirectional global self-attention block over 32x32 FPN tokens for full-scene object segmentation."""
+
+    def __init__(self, d_model, n_heads, d_ff, dropout=0.05):
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.dropout = dropout
+        self.norm1 = RMSNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.proj = nn.Linear(d_model, d_model, bias=False)
+        self.norm2 = RMSNorm(d_model)
+        self.ff = SwiGLU(d_model, d_ff, dropout=dropout)
+
+    def forward(self, x):
+        B, S, C = x.shape
+        q, k, v = self.qkv(self.norm1(x)).chunk(3, dim=-1)
+        q = self.q_norm(q.view(B, S, self.n_heads, self.head_dim).transpose(1, 2))
+        k = self.k_norm(k.view(B, S, self.n_heads, self.head_dim).transpose(1, 2))
+        v = v.view(B, S, self.n_heads, self.head_dim).transpose(1, 2)
+        y = F.scaled_dot_product_attention(q, k, v, dropout_p=self.dropout if self.training else 0.0)
+        x = x + self.proj(y.transpose(1, 2).contiguous().view(B, S, C))
+        return x + self.ff(self.norm2(x))
+
+
 class StrokePainter(nn.Module):
-    """~45M Unified 9-Ch FPN-Only Stroke-Level Conditional AR Painter."""
+    """~45M (+10M optional global ViT encoder) Unified 9-Ch FPN-Only Stroke-Level Conditional AR Painter."""
 
     def __init__(self, cfg: StrokePainterConfig):
         super().__init__()
         self.cfg = cfg
         self.fpn = PixelFPNStem(in_ch=cfg.fpn_in_ch, d_model=cfg.d_model, grid=cfg.fpn_grid)
         self.img_pos = nn.Parameter(torch.zeros(1, cfg.fpn_grid * cfg.fpn_grid, cfg.d_model))
+        self.vis_blocks = nn.ModuleList(
+            [VisEncoderBlock(cfg.d_model, cfg.n_heads, cfg.d_ff, dropout=cfg.dropout) for _ in range(cfg.n_vis_layers)]
+        )
+        self.vis_norm = RMSNorm(cfg.d_model) if cfg.n_vis_layers > 0 else nn.Identity()
 
         # BOS stroke embedding + previous-stroke attribute & vertex summary embeddings
         self.bos_emb = nn.Parameter(torch.zeros(1, 1, cfg.d_model))
@@ -326,6 +358,20 @@ class StrokePainter(nn.Module):
             e = e + self.prev_geom_proj(geom6.to(e.dtype))
         return e
 
+    def _encode_visual(self, pixel_values_9ch, dtype):
+        ctx_raw = self.fpn(pixel_values_9ch.to(dtype))  # (B, G*G, D)
+        ctx = ctx_raw + self.img_pos.to(dtype)
+        for vblk in self.vis_blocks:
+            if self.grad_checkpointing and self.training:
+                ctx = grad_ckpt(vblk, ctx, use_reentrant=False)
+            else:
+                ctx = vblk(ctx)
+        ctx = self.vis_norm(ctx)
+        B = pixel_values_9ch.shape[0]
+        G = self.cfg.fpn_grid
+        fpn_map = ctx.transpose(1, 2).reshape(B, self.cfg.d_model, G, G)
+        return ctx, fpn_map
+
     def forward_loss(self, pixel_values_9ch, batch):
         """
         Teacher-forced forward pass returning total loss & breakdown dict.
@@ -336,10 +382,7 @@ class StrokePainter(nn.Module):
         device = pixel_values_9ch.device
         dtype = self.bos_emb.dtype
 
-        ctx_raw = self.fpn(pixel_values_9ch.to(dtype))  # (B, G*G, D)
-        G = self.cfg.fpn_grid
-        fpn_map = ctx_raw.transpose(1, 2).reshape(B, self.cfg.d_model, G, G)
-        ctx = ctx_raw + self.img_pos.to(dtype)
+        ctx, fpn_map = self._encode_visual(pixel_values_9ch, dtype)
 
         # Shift right: input[0] = BOS, input[t] = stroke[t-1]
         prev_emb = self._embed_stroke_attrs(
@@ -447,10 +490,7 @@ class StrokePainter(nn.Module):
         device = pixel_values_9ch.device
         dtype = self.bos_emb.dtype
         B = pixel_values_9ch.shape[0]
-        ctx_raw = self.fpn(pixel_values_9ch.to(dtype))
-        G = self.cfg.fpn_grid
-        fpn_map = ctx_raw.transpose(1, 2).reshape(B, self.cfg.d_model, G, G)
-        ctx = ctx_raw + self.img_pos.to(dtype)
+        ctx, fpn_map = self._encode_visual(pixel_values_9ch, dtype)
 
         ctx_ks, ctx_vs = [], []
         for blk in self.blocks:

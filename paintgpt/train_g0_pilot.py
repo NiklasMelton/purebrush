@@ -445,6 +445,7 @@ def main():
     ap.add_argument("--lr", type=float, default=4e-4)
     ap.add_argument("--warmup", type=int, default=500)
     ap.add_argument("--detail-weight", type=float, default=2.5)
+    ap.add_argument("--n-vis-layers", type=int, default=0, help="Global ViT encoder layers over 32x32 FPN tokens (e.g. 4 = +10M)")
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--workers", type=int, default=3)
@@ -513,7 +514,7 @@ def main():
     )
 
     if args.arch == "stroke":
-        cfg = StrokePainterConfig()
+        cfg = StrokePainterConfig(n_vis_layers=args.n_vis_layers)
         model = StrokePainter(cfg).to(device)
         model.grad_checkpointing = args.grad_checkpoint
     else:
