@@ -68,9 +68,10 @@ class PaintGPTConfig:
     d_ff: int = 2048
     text_dim: int = 1152
     img_dim: int = 1152
-    img_patches: int = 256   # 16x16 or 27x27 (729) SigLIP 2 spatial grid
+    img_patches: int = 256   # 16x16 or 27x27 (729) or 32x32 (1024) spatial grid
     use_pixel_fpn: bool = False  # Trainable multi-scale pixel Conv/FPN fused into the spatial grid
-    fpn_in_ch: int = 3       # 3 for Pass 1 (Target RGB), 9 for Pass-2 Refiner ([Target, Canvas, Target-Canvas])
+    fpn_in_ch: int = 3       # 3 for Pass 1 (Target RGB), 9 for unified [Target, Canvas, Target-Canvas]
+    n_vis_layers: int = 0    # Optional global ViT encoder layers over FPN tokens (4L = +10M from reserve)
     dropout: float = 0.05
 
 
@@ -245,6 +246,33 @@ class Block(nn.Module):
         return x, new_kv, new_ctx_kv
 
 
+class VisEncoderBlock(nn.Module):
+    """Bidirectional global self-attention block over 32x32 FPN tokens."""
+
+    def __init__(self, cfg: PaintGPTConfig):
+        super().__init__()
+        self.n_heads = cfg.n_heads
+        self.head_dim = cfg.d_model // cfg.n_heads
+        self.dropout = cfg.dropout
+        self.norm1 = RMSNorm(cfg.d_model)
+        self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.norm2 = RMSNorm(cfg.d_model)
+        self.ff = SwiGLU(cfg)
+
+    def forward(self, x):
+        B, S, C = x.shape
+        q, k, v = self.qkv(self.norm1(x)).chunk(3, dim=-1)
+        q = self.q_norm(q.view(B, S, self.n_heads, self.head_dim).transpose(1, 2))
+        k = self.k_norm(k.view(B, S, self.n_heads, self.head_dim).transpose(1, 2))
+        v = v.view(B, S, self.n_heads, self.head_dim).transpose(1, 2)
+        y = F.scaled_dot_product_attention(q, k, v, dropout_p=self.dropout if self.training else 0.0)
+        x = x + self.proj(y.transpose(1, 2).contiguous().view(B, S, C))
+        return x + self.ff(self.norm2(x))
+
+
 class PaintGPT(nn.Module):
     def __init__(self, cfg: PaintGPTConfig):
         super().__init__()
@@ -270,9 +298,13 @@ class PaintGPT(nn.Module):
             g_side = int(round(math.sqrt(cfg.img_patches)))
             self.pixel_fpn = PixelFPNStem(in_ch=cfg.fpn_in_ch, d_model=cfg.d_model, grid=g_side)
             self.fpn_scale = nn.Parameter(torch.tensor(0.10))
+            self.vis_blocks = nn.ModuleList([VisEncoderBlock(cfg) for _ in range(cfg.n_vis_layers)])
+            self.vis_norm = RMSNorm(cfg.d_model) if cfg.n_vis_layers > 0 else nn.Identity()
         else:
             self.pixel_fpn = None
             self.fpn_scale = None
+            self.vis_blocks = nn.ModuleList()
+            self.vis_norm = nn.Identity()
 
         self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layers)])
         self.norm_f = RMSNorm(cfg.d_model)
@@ -288,7 +320,9 @@ class PaintGPT(nn.Module):
             if name.endswith(("proj.weight", "out_proj.weight", "w3.weight")):
                 nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * cfg.n_layers))
         if self.pixel_fpn is not None:
-            nn.init.normal_(self.pixel_fpn.fuse.weight, mean=0.0, std=0.002)
+            # Use full-scale init when standalone FPN+ViT (n_vis_layers > 0); tiny residual init when SigLIP sidecar
+            std_fuse = 0.02 if cfg.n_vis_layers > 0 else 0.002
+            nn.init.normal_(self.pixel_fpn.fuse.weight, mean=0.0, std=std_fuse)
 
         self.register_buffer("rope_cos", None, persistent=False)
         self.register_buffer("rope_sin", None, persistent=False)
@@ -333,6 +367,12 @@ class PaintGPT(nn.Module):
                 if img_mask is None:
                     img_mask = torch.ones((B_i, N_i), dtype=torch.bool, device=dev_i)
                 ctx_i = fpn_toks + self.img_pos[:, :N_i, :].to(dtype) + self.mod_img.to(dtype)
+                for vblk in self.vis_blocks:
+                    if self.grad_checkpointing and self.training:
+                        ctx_i = grad_ckpt(vblk, ctx_i, use_reentrant=False)
+                    else:
+                        ctx_i = vblk(ctx_i)
+                ctx_i = self.vis_norm(ctx_i)
                 ctx_i = ctx_i * img_mask.unsqueeze(-1).to(dtype)
             parts_ctx.append(ctx_i)
             parts_mask.append(img_mask)
@@ -485,3 +525,98 @@ class PaintGPT(nn.Module):
                 break
 
         return torch.cat(out, dim=1)
+
+    @torch.inference_mode()
+    def generate_fast(
+        self,
+        pixel_values,
+        max_new_tokens=3180,
+        temperature=0.60,
+        top_p=0.92,
+    ):
+        """
+        Zero-CPU-sync static-KV-cache + LUT Grammar FSM generation for FPN-only Stage-2 Painter V.
+        """
+        from paintgpt.stroke_codec import build_grammar_lut
+
+        device = pixel_values.device
+        B = pixel_values.shape[0]
+        dtype = self.tok_emb.weight.dtype
+
+        if not hasattr(self, "_fsm_mask") or self._fsm_mask.device != device:
+            am, ns, st, dn = build_grammar_lut()
+            self._fsm_mask = torch.from_numpy(am).to(device)
+            self._fsm_next = torch.from_numpy(ns).long().to(device)
+            self._fsm_start = int(st)
+            self._fsm_done = int(dn)
+
+        ctx, ctx_mask = self._build_ctx(text_feats=None, pixel_values=pixel_values, dtype=dtype)
+        ctx_kvs = []
+        for blk in self.blocks:
+            S = ctx.shape[1]
+            k, v = blk.cross_attn.kv_proj(ctx).chunk(2, dim=-1)
+            k = k.view(B, S, blk.cross_attn.n_heads, blk.cross_attn.head_dim).transpose(1, 2).contiguous()
+            v = v.view(B, S, blk.cross_attn.n_heads, blk.cross_attn.head_dim).transpose(1, 2).contiguous()
+            ctx_kvs.append((k, v))
+
+        head_dim = self.cfg.d_model // self.cfg.n_heads
+        k_caches = [torch.empty((B, self.cfg.n_heads, max_new_tokens + 1, head_dim), device=device, dtype=dtype) for _ in range(len(self.blocks))]
+        v_caches = [torch.empty((B, self.cfg.n_heads, max_new_tokens + 1, head_dim), device=device, dtype=dtype) for _ in range(len(self.blocks))]
+        cos_all, sin_all = self._get_rope(max_new_tokens + 1, device, offset=0)
+
+        eff_w = self._eff_emb_weight()
+        out = torch.full((B, max_new_tokens + 1), PAD, dtype=torch.long, device=device)
+        out[:, 0] = BOS
+        cur = out[:, 0:1]
+        fsm_state = torch.full((B,), self._fsm_start, dtype=torch.long, device=device)
+
+        for step in range(max_new_tokens):
+            x = F.embedding(cur, eff_w)
+            cos = cos_all[step : step + 1]
+            sin = sin_all[step : step + 1]
+            for li, blk in enumerate(self.blocks):
+                h_n = blk.norm1(x)
+                q, k, v = blk.self_attn.qkv(h_n).chunk(3, dim=-1)
+                q = apply_rope(q.view(B, 1, blk.self_attn.n_heads, head_dim).transpose(1, 2), cos, sin)
+                k = apply_rope(k.view(B, 1, blk.self_attn.n_heads, head_dim).transpose(1, 2), cos, sin)
+                v = v.view(B, 1, blk.self_attn.n_heads, head_dim).transpose(1, 2)
+                k_caches[li][:, :, step : step + 1, :] = k
+                v_caches[li][:, :, step : step + 1, :] = v
+                y = F.scaled_dot_product_attention(q, k_caches[li][:, :, : step + 1, :], v_caches[li][:, :, : step + 1, :])
+                x = x + blk.self_attn.proj(y.transpose(1, 2).contiguous().view(B, 1, self.cfg.d_model))
+
+                q2 = blk.cross_attn.q_proj(blk.norm2(x)).view(B, 1, blk.cross_attn.n_heads, head_dim).transpose(1, 2)
+                ck, cv = ctx_kvs[li]
+                y2 = F.scaled_dot_product_attention(q2, ck, cv)
+                x = x + blk.cross_attn.out_proj(y2.transpose(1, 2).contiguous().view(B, 1, self.cfg.d_model))
+                x = x + blk.ff(blk.norm3(x))
+
+            logits = F.linear(self.norm_f(x), eff_w)[:, -1, :].float()
+            mask = self._fsm_mask[fsm_state]
+            logits = logits.masked_fill(~mask, -1e9)
+
+            if temperature <= 0.0:
+                nxt = logits.argmax(dim=-1, keepdim=True)
+            else:
+                probs = F.softmax(logits / temperature, dim=-1)
+                if top_p < 1.0:
+                    sorted_p, sorted_idx = torch.sort(probs, descending=True, dim=-1)
+                    cum_p = torch.cumsum(sorted_p, dim=-1)
+                    cutoff = cum_p > top_p
+                    cutoff[..., 1:] = cutoff[..., :-1].clone()
+                    cutoff[..., 0] = False
+                    sorted_p = sorted_p.masked_fill(cutoff, 0.0)
+                    sorted_p = sorted_p / sorted_p.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                    nxt = sorted_idx.gather(-1, torch.multinomial(sorted_p, 1))
+                else:
+                    nxt = torch.multinomial(probs, 1)
+
+            done_mask = (fsm_state == self._fsm_done)
+            nxt = torch.where(done_mask.unsqueeze(-1), torch.full_like(nxt, PAD), nxt)
+            out[:, step + 1] = nxt.squeeze(1)
+            fsm_state = torch.where(done_mask, fsm_state, self._fsm_next[fsm_state, nxt.squeeze(1)])
+            cur = nxt
+            if (step + 1) % 64 == 0 and (fsm_state == self._fsm_done).all():
+                return out[:, : step + 2]
+
+        return out

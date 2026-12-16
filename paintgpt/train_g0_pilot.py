@@ -436,17 +436,12 @@ def evaluate_painter(model, arch, val_rows, img_bin, img_idx_map, svg2drawing, o
         pix9 = torch.stack([torch.cat([t, blank, t - blank], dim=0) for t in tgts_norm], dim=0).to(device)
         for i in range(0, len(sel), 4):
             bs = min(4, len(sel) - i)
-            dummy_txt = torch.zeros((bs, 1, model.cfg.text_dim), device=device, dtype=amp_dtype)
-            dummy_m = torch.zeros((bs, 1), device=device, dtype=torch.bool)
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
-                seqs = model.generate(
-                    dummy_txt, dummy_m,
-                    pixel_values=pix9[i : i + bs],
+                seqs = model.generate_fast(
+                    pix9[i : i + bs],
                     max_new_tokens=3180,
                     temperature=0.60,
                     top_p=0.92,
-                    cfg_scale=1.0,
-                    use_grammar=True,
                 )
             for s in seqs.cpu().tolist():
                 pred_docs.append(decode_tokens(s))
@@ -601,6 +596,7 @@ def main():
         cfg = PaintGPTConfig(
             max_seq_len=3200, d_model=512, n_layers=8, n_heads=8, d_ff=1368,
             text_dim=384, img_dim=512, img_patches=1024, use_pixel_fpn=True, fpn_in_ch=9,
+            n_vis_layers=args.n_vis_layers,
         )
         model = PaintGPT(cfg).to(device)
         model.grad_checkpointing = args.grad_checkpoint
