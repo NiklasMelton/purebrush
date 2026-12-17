@@ -1,0 +1,10 @@
+torch>=2.1.0
+diffusers>=0.30.0
+transformers>=4.44.0
+accelerate>=0.33.0
+safetensors>=0.4.0
+numpy>=1.26.0
+opencv-python-headless>=4.9.0
+pillow>=10.0.0
+# Optional: required only for LoRA training (paintgpt/train_lora.py)
+pyarrow>=15.0.0

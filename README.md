@@ -1,25 +1,93 @@
 # PaintGPT
 
-**PaintGPT** is a fast, compact (~54M–150M parameter) autoregressive Transformer that generates colored, depth-layered vector paintings natively in the `drawing.js` (`version: 1`) format in ~1 second per painting.
+**PaintGPT** is a fast, compact (~448M parameter) text-to-vector-painting system that generates layered, pure-brushstroke paintings natively in the `drawing.js` (`version: 1`) SVG/JSON format — running smoothly on local CPU, Apple Silicon (MPS), or CUDA GPUs.
+
+## Architecture
+
+PaintGPT uses a two-stage pipeline:
+
+1. **Stage 1 — Visual Planner (`~447.7M` params):** A painterly, spatially grounded LoRA-merged [`nota-ai/bk-sdm-tiny`](https://huggingface.co/nota-ai/bk-sdm-tiny) UNet (`323.4M`) + CLIP text encoder (`123.1M`) + [`madebyollin/taesd`](https://huggingface.co/madebyollin/taesd) tiny decoder (`1.2M`), sampled with DPM++ 2M Karras (`12` steps at `384×384`).
+2. **Stage 2 — Pure-Brushstroke Differentiable Vectorizer (`0` neural params):** A 4-stage coarse-to-fine differentiable Catmull-Rom brushstroke optimizer (`paintgpt/diff_vectorizer.py`) with a tile-parallel C++17 CPU rasterizer (`paintgpt/_diff_raster_cpu.cpp`, compiled lazily on first run). It paints ~900 layered strokes across 3 depth layers (horizon washes → mid glazes → fine feathered brushwork → micro focal liners) using focal-weighted L1 + multi-scale Sobel edge loss. An optional deterministic hybrid vectorizer (`paintgpt/plan_vectorizer.py`) is also included.
+3. **Native Vector Output (`renderer/drawing.js`):** Zero-dependency `drawing.js` (`version: 1`) JSON/SVG renderer with live 1-by-1 brushstroke playback and SVG/JSON export.
 
 ## Repository Layout
 
-- `renderer/` — Zero-dependency `drawing.js` (`version: 1`) canvas/SVG renderer and `svg2drawing.mjs` persistent Node+`sharp` render worker.
-- `paintgpt/` — Core model & training package:
-  - `tokenizer.py` — 768-token grammar-safe `drawing.js` tokenizer (3 depth layers, flat/5-direction gradient fills, curved strokes with weight/softness/opacity/pressure, 512 RGB colors, 0–100 coordinates, finite-state grammar mask, and coherent geometric/HSV augmentation).
-  - `model.py` — Autoregressive Transformer with RoPE, SwiGLU, RMSNorm, token-level SigLIP 2 text cross-attention, KV-cache, and Classifier-Free Guidance (CFG).
-  - `train.py` — Multi-GPU `torchrun` DDP training loop with Best-of-N SigLIP 2 evaluation and live contact-sheet rendering.
-- `data_pipeline/` — End-to-end painting inverse-rendering & captioning pipeline:
-  - `inverse_render_gpu.py` — Layered v4 GPU inverse renderer (Depth Anything V2 Large + saliency-selected SAM 2.1 Base+ + 4-mode gradient fitting + 2-round residual sub-polygons + exact Catmull-Rom CUDA `drawing.js` brushwork with pressure-controlled liners).
-  - `stage1_index.py` — Media-filtered WikiArt shard indexer (SigLIP 2 painterly-media filter + balanced genres).
-  - `stage1_render.py` — Preemption-safe sharded v4 inverse renderer.
-  - `stage1c_caption.py` & `stage1c_merge.py` — Original-image `Qwen2.5-VL-7B-Instruct` multi-style captioning (`short` / `medium` / `detailed` + safety filter) and SigLIP 2 render-caption alignment scoring.
-- `hpc/` — Slurm job scripts and `stage.sh` / `fetch.sh` helpers for Missouri S&T Mill HPC (`V100-SXM2-32GB` & `H100`).
-- `docs/data_collection_report.md` — Initial data collection and inverse-rendering research report.
+- `paintgpt/web_app.py` & `web/index.html` — Local CPU Web Studio (zero web-framework dependencies) with live 1-by-1 brushstroke streaming, stroke replay, and SVG/JSON export.
+- `paintgpt/generate.py` — Standalone CLI generator and minimal-pair evaluator (CPU / MPS / CUDA).
+- `paintgpt/diff_vectorizer.py` — Primary 4-stage pure-brushstroke differentiable vectorizer.
+- `paintgpt/_diff_raster_cpu.cpp` & `paintgpt/diff_raster_cpu.py` — Tile-parallel C++17 CPU differentiable rasterizer and PyTorch autograd bridge.
+- `paintgpt/plan_vectorizer.py` — Shared background/focal helpers and optional fast hybrid vectorizer.
+- `paintgpt/train_lora.py` — Optional Stage-1 rank-64 LoRA training script (pure PyTorch, exports a merged Diffusers UNet).
+- `renderer/drawing.js` & `renderer/svg2drawing.mjs` — Native `version: 1` vector painting renderer and Node render worker.
+- `eval/minimal_pair_prompts.json` — 24-prompt minimal-pair evaluation suite (color binding, spatial layout, count, focal detail, subject swaps).
 
-## Pilot Milestone (`paintgpt-pilot-v3`)
+## Installation
 
-- **Dataset:** `11,602` media-filtered, safety-filtered WikiArt paintings (`paintgpt_wikiart_v1_train.parquet`), median v4 reconstruction **`22.77 dB` PSNR**, **`0.759` SigLIP 2 cosine**, captioned from originals with `Qwen2.5-VL-7B-Instruct`.
-- **Model:** `54.48M` parameters (`12` layers, `d_model=512`, `8` heads, frozen SigLIP 2 token-level cross-attention).
-- **Training:** `7,500` steps on `5× H100` in **13 minutes** (`val_loss = 1.9254`).
-- **Inference:** `100%` valid `drawing.js` JSON via grammar-constrained KV-cached decoding (`~0.8 s` single sample, `3.36 s` Best-of-6 SigLIP 2 reranked; `0.1132` mean SigLIP 2 cos on Bird World scene prompts, up to `0.159`).
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+A C++17 compiler (`clang++` or `g++`) is recommended for fast CPU Stage-2 vectorization; if unavailable, PaintGPT falls back to PyTorch automatically.
+
+## Weights Setup
+
+Place the merged Stage-1 UNet weights directory at:
+
+```text
+models/paintgpt-unet/
+```
+
+Base text encoder, scheduler, and TAESD decoder weights (`nota-ai/bk-sdm-tiny` and `madebyollin/taesd`) are downloaded automatically from Hugging Face Hub on first run. You can also point to a custom weights path with `--unet-dir /path/to/paintgpt-unet`.
+
+## Local CPU Web Studio
+
+Launch the interactive studio (streams brushstrokes 1-by-1 as they are painted):
+
+```bash
+python3 paintgpt/web_app.py --port 7860 --cpu-threads 8
+```
+
+Then open [http://127.0.0.1:7860](http://127.0.0.1:7860) in your browser.
+
+## CLI Usage
+
+Generate a single vector painting (`drawing.js` JSON + Stage-1 visual plan PNG):
+
+```bash
+python3 paintgpt/generate.py \
+  --prompt "A gleaming copper teapot beside two fresh lemons on a linen cloth" \
+  --out-json teapot.json \
+  --out-plan teapot_plan.png
+```
+
+Useful flags:
+- `--device {auto,cuda,mps,cpu}` — Device selection (default: `auto`)
+- `--vectorizer {diff,hybrid}` — Stage-2 vectorizer (default: `diff`, pure-brushstroke differentiable)
+- `--steps 12 --cfg 7.5 --seed 2026` — Sampling controls
+- `--unet-dir models/paintgpt-unet` — Path to merged Stage-1 UNet directory
+
+Run the 24-prompt minimal-pair evaluation suite (requires Node.js for `renderer/svg2drawing.mjs`):
+
+```bash
+python3 paintgpt/generate.py \
+  --eval-minimal-pairs eval/minimal_pair_prompts.json \
+  --svg2drawing renderer/svg2drawing.mjs \
+  --out-dir results/e2e_eval
+```
+
+## Optional: Training Stage-1 LoRA
+
+`paintgpt/train_lora.py` trains rank-64 LoRA adapters on `nota-ai/bk-sdm-tiny` (single GPU or multi-GPU via `torchrun`) and exports a merged Diffusers UNet (`paintgpt-unet/`) with zero extra inference parameters:
+
+```bash
+torchrun --nproc_per_node=1 paintgpt/train_lora.py \
+  --train-parquet /path/to/captions.parquet \
+  --img-bin /path/to/images.bin \
+  --img-idx /path/to/images_index.parquet \
+  --split-parquet /path/to/splits.parquet \
+  --minimal-pairs eval/minimal_pair_prompts.json \
+  --svg2drawing renderer/svg2drawing.mjs \
+  --out-dir checkpoints/paintgpt-lora
+```

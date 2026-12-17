@@ -1,17 +1,17 @@
 """
-PaintGPT v2 Stage-1 Trainer: Painterly + Spatial-Grounded LoRA Fine-Tuning of BK-SDM-Tiny (~447.7M total).
+PaintGPT Stage-1 Trainer: Painterly + Spatial-Grounded LoRA Fine-Tuning of BK-SDM-Tiny (~447.7M total).
 
 Trains rank-64 LoRA adapters (pure PyTorch, zero peft dependency) on all attention & FFN projections
-of nota-ai/bk-sdm-tiny's 323M UNet at 384x384 (48x48 latent) over our 221,287 dHash-deduped paintings:
+of nota-ai/bk-sdm-tiny's 323M UNet at 384x384 (48x48 latent):
   - Preserves open-world rare nouns (robin, tulip, gondola, fox, owl, teapot) via LoRA regularization
-  - Teaches cohesive painterly style natively (so plan_vectorizer.py Det-512 hits 21-22+ dB!)
+  - Teaches cohesive painterly style natively for high-fidelity Stage-2 vectorization
   - Fixes left/right spatial obedience via 4x spatial-caption upsampling + synchronized horizontal flip
   - Strips verbose "The painting features/depicts..." boilerplate 60% of the time for concise prompt support
   - Uses Min-SNR-gamma (gamma=5.0) + noise offset (0.05) + EMA (0.999)
-  - Exports a standard merged diffusers UNet2DConditionModel (`unet_merged_best/`) with ZERO extra
-    inference params (447.7M total with TAESD 1.2M + CLIP 123M + UNet 323M + plan_vectorizer 0M).
+  - Exports a standard merged diffusers UNet2DConditionModel (`paintgpt-unet/`) with ZERO extra
+    inference params (447.7M total with TAESD 1.2M + CLIP 123M + UNet 323M + 0-param Stage-2 vectorizer).
 
-Preemption-safe (requeue): atomic checkpoint_latest.pt + auto-resume. Volta-safe DDP (gloo on SM<80).
+Preemption-safe: atomic checkpoint_latest.pt + auto-resume. Supports single-GPU or torchrun DDP.
 """
 import argparse
 import copy
@@ -42,7 +42,21 @@ ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from paintgpt.plan_vectorizer import VectorizerConfig, vectorize_image  # noqa: E402
-from paintgpt.tokenizer import apply_image_augmentation, swap_left_right_text  # noqa: E402
+
+
+def swap_left_right_text(text: str) -> str:
+    """Swap left/right directional tokens in captions during horizontal flip augmentation."""
+    def _repl(m: re.Match) -> str:
+        tok = m.group(0)
+        low = tok.lower()
+        rep = "right" if low == "left" else "left"
+        if tok.isupper():
+            return rep.upper()
+        if tok[0].isupper():
+            return rep.capitalize()
+        return rep
+
+    return re.sub(r"\b(left|right)\b", _repl, text, flags=re.IGNORECASE)
 
 
 BOILERPLATE_RE = re.compile(
@@ -183,7 +197,7 @@ class PaintingCaptionDataset(Dataset):
                 if do_flip:
                     cap = swap_left_right_text(cap)
             if do_flip:
-                im = apply_image_augmentation(im, {"do_flip": True, "do_col": False, "dh": 0.0, "ds": 1.0, "dv": 1.0})
+                im = im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         else:
             cap = clean_caption(cm or cd or cs, strip_prob=0.50, rng=rng)
 
@@ -536,7 +550,7 @@ def main():
                     p2p_psnr = evaluate_minimal_pairs(
                         args.base_model, ema_lora, args.rank, args.alpha,
                         args.minimal_pairs, args.svg2drawing,
-                        out_dir / f"val_v2_step{step:06d}.jpg",
+                        out_dir / f"val_step{step:06d}.jpg",
                         device, amp_dtype, res=args.res, steps=12, cfg=7.5,
                     )
                     print(f"step {step}/{args.steps} | VAL min_snr_mse={val_loss:.4f} | plan2paint_psnr={p2p_psnr:.2f} dB", flush=True)
@@ -545,8 +559,8 @@ def main():
                     if val_loss < best_val:
                         best_val = val_loss
                         atomic_save({"step": step, "val_loss": val_loss, "rank": args.rank, "alpha": args.alpha, "ema_lora": ema_lora}, out_dir / "lora_best.pt")
-                        export_merged_unet(args.base_model, ema_lora, args.rank, args.alpha, out_dir / "unet_merged_best")
-                        print(f"step {step}/{args.steps} | Exported new best merged UNet -> {out_dir / 'unet_merged_best'}", flush=True)
+                        export_merged_unet(args.base_model, ema_lora, args.rank, args.alpha, out_dir / "paintgpt-unet")
+                        print(f"step {step}/{args.steps} | Exported new best merged UNet -> {out_dir / 'paintgpt-unet'}", flush=True)
 
                 if world_size > 1:
                     dist.barrier()

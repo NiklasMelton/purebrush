@@ -1,10 +1,11 @@
 """
-PaintGPT v2 Local CPU Web GUI Server.
+PaintGPT Local CPU Web Studio Server.
 
 Zero external web-framework dependencies (uses Python stdlib ThreadingHTTPServer).
-Runs Stage-1 (BK-SDM-Tiny LoRA-r64 merged @ 384 + TAESD) and Stage-2 (plan_vectorizer.py
-or diff_vectorizer.py) strictly on CPU, and serves renderer/drawing.js directly to the
-browser so the native version-1 vector painting renders crisply as live SVG!
+Runs Stage-1 (BK-SDM-Tiny LoRA-merged @ 384 + TAESD) and Stage-2 (pure-brushstroke
+differentiable vectorizer with C++17 CPU acceleration, or optional fast hybrid vectorizer)
+strictly on CPU, and serves renderer/drawing.js directly to the browser so the native
+version-1 vector painting streams live 1-by-1 as SVG.
 
 Usage:
   .venv/bin/python paintgpt/web_app.py --port 7860 --cpu-threads 8
@@ -73,7 +74,7 @@ class PaintGPTEngine:
         pil_im.save(buf, format="PNG")
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
-    def generate(self, prompt: str, mode: str = "sharp", steps: int = 12, cfg: float = 7.5, seed: int = 2026, emit=None):
+    def generate(self, prompt: str, mode: str = "pure_cpu", steps: int = 12, cfg: float = 7.5, seed: int = 2026, emit=None):
         if not self.ready or self.pipe is None:
             raise RuntimeError(self.load_error or "Model is still loading on CPU, please wait a few seconds.")
         with self._lock:
@@ -202,7 +203,7 @@ def make_handler(engine: PaintGPTEngine, web_dir: Path, renderer_dir: Path):
                 if not prompt:
                     self._send_json(400, {"error": "Please enter a prompt."})
                     return
-                mode = str(body.get("mode", "sharp"))
+                mode = str(body.get("mode", "pure_cpu"))
                 steps = max(4, min(30, int(body.get("steps", 12))))
                 cfg = max(1.0, min(15.0, float(body.get("cfg", 7.5))))
                 seed = int(body.get("seed", 2026))
@@ -240,7 +241,7 @@ def make_handler(engine: PaintGPTEngine, web_dir: Path, renderer_dir: Path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--unet-dir", default=str(REPO_ROOT / "models" / "v2" / "unet_merged_best"))
+    ap.add_argument("--unet-dir", default=str(REPO_ROOT / "models" / "paintgpt-unet"))
     ap.add_argument("--base-model", default="nota-ai/bk-sdm-tiny")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7860)

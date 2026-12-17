@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PaintGPT v2 — Local CPU Studio</title>
+  <title>PaintGPT — Local CPU Studio</title>
   <style>
     :root {
       --bg: #0f1117;
@@ -288,7 +288,7 @@
 <body>
   <header>
     <div class="brand">
-      <span>PaintGPT v2</span>
+      <span>PaintGPT</span>
       <span class="badge">Native drawing.js v1</span>
     </div>
     <div class="badge" id="statusBadge">
@@ -429,17 +429,25 @@
       onQueueDrained = null;
     }
 
-    function paintOneStroke(stroke, phaseLabel = "") {
-      const layerIdx = Math.max(0, Math.min(2, stroke.layer ?? 0));
-      const g = document.getElementById(`layer-${layerIdx}`);
-      if (g) {
-        g.insertAdjacentHTML("beforeend", strokeSvg(stroke));
+    function paintStrokeBatch(items) {
+      const byLayer = ["", "", ""];
+      let lastPhase = "";
+      for (const item of items) {
+        const layerIdx = Math.max(0, Math.min(2, item.stroke.layer ?? 0));
+        byLayer[layerIdx] += strokeSvg(item.stroke);
+        if (item.phase) lastPhase = item.phase;
       }
-      paintedCount += 1;
+      for (let i = 0; i < 3; i++) {
+        if (byLayer[i]) {
+          const g = document.getElementById(`layer-${i}`);
+          if (g) g.insertAdjacentHTML("beforeend", byLayer[i]);
+        }
+      }
+      paintedCount += items.length;
       const lbl = document.getElementById("paintLabel");
       if (lbl) {
-        lbl.textContent = phaseLabel
-          ? `${phaseLabel} · ${paintedCount} strokes`
+        lbl.textContent = lastPhase
+          ? `${lastPhase} · ${paintedCount} strokes`
           : `Native drawing.js Vector Painting · ${paintedCount} strokes`;
       }
     }
@@ -448,8 +456,9 @@
       if (rafId !== null) return;
       const tick = () => {
         if (strokeQueue.length > 0) {
-          const item = strokeQueue.shift();
-          paintOneStroke(item.stroke, item.phase);
+          const batchSize = Math.max(12, Math.ceil(strokeQueue.length / 18));
+          const items = strokeQueue.splice(0, batchSize);
+          paintStrokeBatch(items);
           rafId = requestAnimationFrame(tick);
         } else {
           rafId = null;
@@ -547,7 +556,7 @@
       if (!currentSvg) return;
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob([currentSvg], { type: "image/svg+xml" }));
-      a.download = "paintgpt_v2.svg";
+      a.download = "paintgpt.svg";
       a.click();
     });
 
@@ -555,7 +564,7 @@
       if (!currentResult) return;
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob([JSON.stringify(currentResult.doc, null, 2)], { type: "application/json" }));
-      a.download = "paintgpt_v2_drawing.json";
+      a.download = "paintgpt_drawing.json";
       a.click();
     });
 

@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "description": "Frozen unseen minimal-pair prompt suite for Gate G1 (Planner) and end-to-end PaintGPT evaluation. Tests color binding, spatial placement, count/multiplicity, small focal object presence, and subject swaps.",
+  "description": "Frozen unseen minimal-pair prompt suite for end-to-end PaintGPT evaluation. Tests color binding, spatial placement, count/multiplicity, small focal object presence, and subject swaps.",
   "pairs": [
     {
       "pair_id": "color_boat",

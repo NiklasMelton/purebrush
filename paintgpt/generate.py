@@ -1,27 +1,26 @@
 """
-PaintGPT v2 — Standalone Text-to-Painting Generator & End-to-End Evaluator.
+PaintGPT — Standalone Text-to-Painting Generator & End-to-End Evaluator.
 
 Architecture (447.7M unique inference params, ~895 MB FP16):
   - Stage 1: Painterly fine-tuned BK-SDM-Tiny UNet (323.4M) + CLIP Text Encoder (123.1M)
              + TAESD Tiny AutoEncoder Decoder (1.2M), DPM++ 2M Karras (12 steps @ 384x384)
-  - Stage 2: 0-Parameter Deterministic Native Vectorizer (paintgpt/plan_vectorizer.py, Det-512)
-             emitting 100% valid native renderer/drawing.js (version: 1) JSON directly.
+  - Stage 2: 0-Parameter Pure-Brushstroke Differentiable Vectorizer (paintgpt/diff_vectorizer.py,
+             with tile-parallel C++17 CPU acceleration) or optional fast hybrid vectorizer
+             (paintgpt/plan_vectorizer.py), emitting native renderer/drawing.js (version: 1) JSON.
 
-Runs fast on Apple Silicon (MPS), CUDA GPU, or CPU (<20s warm CPU, ~3s GPU/MPS).
+Runs on Apple Silicon (MPS), CUDA GPU, or CPU.
 
 Examples:
-  # Generate a single painting on Mac M3 Pro (MPS) or CUDA or CPU:
-  python3 paintgpt/generate_v2.py \
-    --unet-dir /path/to/unet_merged_best \
+  # Generate a single painting:
+  python3 paintgpt/generate.py \
     --prompt "A gleaming copper teapot beside two fresh lemons on a linen cloth" \
     --out-json teapot.json --out-plan teapot_plan.png
 
-  # Run full 24-prompt minimal-pair evaluation + synced GPU & warm CPU latency benchmark:
-  python3 paintgpt/generate_v2.py \
-    --unet-dir /path/to/unet_merged_best \
+  # Run full 24-prompt minimal-pair evaluation + latency benchmark:
+  python3 paintgpt/generate.py \
     --eval-minimal-pairs eval/minimal_pair_prompts.json \
     --svg2drawing renderer/svg2drawing.mjs \
-    --out-dir results/v2/e2e_final
+    --out-dir results/e2e_eval
 """
 import argparse
 import json
@@ -37,7 +36,8 @@ from PIL import Image, ImageDraw
 import torch
 from diffusers import AutoencoderTiny, DPMSolverMultistepScheduler, StableDiffusionPipeline, UNet2DConditionModel
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
 from paintgpt.diff_vectorizer import DiffVectorizerConfig, vectorize_image_diff  # noqa: E402
 from paintgpt.plan_vectorizer import VectorizerConfig, vectorize_image  # noqa: E402
 
@@ -63,7 +63,7 @@ def sync_device(device: torch.device):
         torch.mps.synchronize()
 
 
-def load_v2_pipeline(unet_dir: str, base_model: str, device: torch.device, dtype: torch.dtype):
+def load_pipeline(unet_dir: str, base_model: str, device: torch.device, dtype: torch.dtype):
     unet = UNet2DConditionModel.from_pretrained(unet_dir, torch_dtype=dtype)
     pipe = StableDiffusionPipeline.from_pretrained(
         base_model, unet=unet, torch_dtype=dtype, safety_checker=None, requires_safety_checker=False
@@ -75,7 +75,7 @@ def load_v2_pipeline(unet_dir: str, base_model: str, device: torch.device, dtype
     return pipe
 
 
-def generate_one(pipe, prompt: str, device: torch.device, res=384, steps=12, cfg=7.5, strokes=900, seed=2026, use_diff_vec=False):
+def generate_one(pipe, prompt: str, device: torch.device, res=384, steps=12, cfg=7.5, strokes=900, seed=2026, vectorizer="diff"):
     sync_device(device)
     t0 = time.perf_counter()
     # MPS generator works cleanly on CPU seed or device
@@ -93,7 +93,7 @@ def generate_one(pipe, prompt: str, device: torch.device, res=384, steps=12, cfg
     sync_device(device)
     t1 = time.perf_counter()
 
-    if use_diff_vec:
+    if vectorizer == "diff":
         doc, v_stats = vectorize_image_diff(np.asarray(plan_hi, dtype=np.float32) / 255.0, device=device, cfg=DiffVectorizerConfig())
     else:
         doc, v_stats = vectorize_image(np.asarray(plan_hi, dtype=np.float32) / 255.0, VectorizerConfig(target_strokes=strokes))
@@ -119,7 +119,7 @@ def render_docs_native(docs, svg2drawing_js, tmp_dir, size=256):
     valid, invalid = 0, 0
     try:
         for i, doc in enumerate(docs):
-            out_png = str(Path(tmp_dir) / f"v2_{i:04d}.png")
+            out_png = str(Path(tmp_dir) / f"paint_{i:04d}.png")
             proc.stdin.write(json.dumps({"doc": doc, "out_png": out_png, "size": size}) + "\n")
             proc.stdin.flush()
             j = json.loads(proc.stdout.readline())
@@ -141,14 +141,14 @@ def render_docs_native(docs, svg2drawing_js, tmp_dir, size=256):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--unet-dir", required=True, help="Path to merged PaintGPT v2 UNet directory")
+    ap.add_argument("--unet-dir", default=str(REPO_ROOT / "models" / "paintgpt-unet"), help="Path to merged PaintGPT UNet directory")
     ap.add_argument("--base-model", default="nota-ai/bk-sdm-tiny")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     ap.add_argument("--res", type=int, default=384)
     ap.add_argument("--steps", type=int, default=12)
     ap.add_argument("--cfg", type=float, default=7.5)
     ap.add_argument("--strokes", type=int, default=900)
-    ap.add_argument("--diff-vec", action="store_true", help="Use differentiable PyTorch brushstroke optimizer for Stage 2")
+    ap.add_argument("--vectorizer", default="diff", choices=["diff", "hybrid"], help="Stage-2 vectorizer: pure-brushstroke differentiable (diff) or fast hybrid (hybrid)")
     ap.add_argument("--skip-cpu-bench", action="store_true", help="Skip CPU timing pass")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--prompt", default="", help="Single prompt mode")
@@ -166,8 +166,8 @@ def main():
     dtype = torch.float16 if dev.type in ("cuda", "mps") else torch.float32
 
     if args.prompt:
-        pipe = load_v2_pipeline(args.unet_dir, args.base_model, dev, dtype)
-        plan, doc, tm = generate_one(pipe, args.prompt, dev, res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, use_diff_vec=args.diff_vec)
+        pipe = load_pipeline(args.unet_dir, args.base_model, dev, dtype)
+        plan, doc, tm = generate_one(pipe, args.prompt, dev, res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, vectorizer=args.vectorizer)
         if args.out_json:
             Path(args.out_json).write_text(json.dumps(doc))
         if args.out_plan:
@@ -182,7 +182,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     mp = json.loads(Path(args.eval_minimal_pairs).read_text())
 
-    pipe = load_v2_pipeline(args.unet_dir, args.base_model, dev, dtype)
+    pipe = load_pipeline(args.unet_dir, args.base_model, dev, dtype)
     params = {
         "text_encoder_M": round(count_params(pipe.text_encoder) / 1e6, 2),
         "unet_M": round(count_params(pipe.unet) / 1e6, 2),
@@ -193,14 +193,14 @@ def main():
     params["fp16_mb_approx"] = round(params["total_unique_inference_M"] * 2.0, 1)
 
     # Warmup
-    _, _, _ = generate_one(pipe, "A sailboat on a blue lake.", dev, res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, use_diff_vec=args.diff_vec)
+    _, _, _ = generate_one(pipe, "A sailboat on a blue lake.", dev, res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, vectorizer=args.vectorizer)
 
     plans, docs, slugs, gpu_tms = [], [], [], []
     for pair in mp["pairs"]:
         for side in ("a", "b"):
             slug = pair[side]["slug"]
             prompt = pair[side]["prompt"]
-            pl, doc, tm = generate_one(pipe, prompt, dev, res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, use_diff_vec=args.diff_vec)
+            pl, doc, tm = generate_one(pipe, prompt, dev, res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, vectorizer=args.vectorizer)
             plans.append(pl)
             docs.append(doc)
             slugs.append(slug)
@@ -233,7 +233,7 @@ def main():
             x0 = pad + ci * (tile + pad)
             sheet.paste(im.resize((tile, tile), Image.Resampling.LANCZOS), (x0, y0 + lbl_h))
             draw.text((x0 + 4, y0 + 4), lbl, fill=(235, 235, 240))
-    sheet_path = out_dir / "e2e_v2_minimal_pairs_sheet.jpg"
+    sheet_path = out_dir / "e2e_minimal_pairs_sheet.jpg"
     sheet.save(sheet_path, format="JPEG", quality=86, optimize=True)
 
     # Warm batch-1 CPU latency measurement
@@ -243,12 +243,12 @@ def main():
         if dev.type == "cuda":
             torch.cuda.empty_cache()
         torch.set_num_threads(args.cpu_threads)
-        pipe_cpu = load_v2_pipeline(args.unet_dir, args.base_model, torch.device("cpu"), torch.float32)
-        _, _, _ = generate_one(pipe_cpu, "Warmup prompt.", torch.device("cpu"), res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, use_diff_vec=False)
-        _, _, cpu_tm = generate_one(pipe_cpu, mp["pairs"][0]["a"]["prompt"], torch.device("cpu"), res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, use_diff_vec=False)
+        pipe_cpu = load_pipeline(args.unet_dir, args.base_model, torch.device("cpu"), torch.float32)
+        _, _, _ = generate_one(pipe_cpu, "Warmup prompt.", torch.device("cpu"), res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, vectorizer=args.vectorizer)
+        _, _, cpu_tm = generate_one(pipe_cpu, mp["pairs"][0]["a"]["prompt"], torch.device("cpu"), res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, vectorizer=args.vectorizer)
 
     report = {
-        "architecture": "PaintGPT v2 (BK-SDM-Tiny LoRA-r64 merged @ 384 + TAESD + Det-512 native vectorizer)",
+        "architecture": f"PaintGPT (BK-SDM-Tiny LoRA-r64 merged @ 384 + TAESD + {args.vectorizer} native vectorizer)",
         "params_M": params,
         "res": args.res,
         "steps": args.steps,
@@ -266,7 +266,7 @@ def main():
         "sheet_path": str(sheet_path),
         "sheet_kb": round(sheet_path.stat().st_size / 1024.0, 1),
     }
-    (out_dir / "e2e_v2_report.json").write_text(json.dumps(report, indent=2))
+    (out_dir / "e2e_report.json").write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2), flush=True)
 
 

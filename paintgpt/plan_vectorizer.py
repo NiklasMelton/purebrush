@@ -1,8 +1,8 @@
 """
-Standalone 0-Parameter Deterministic Native Vectorizer (v2 — Detail-Sharp, 384x384/256x256 -> drawing.js v1).
+Standalone 0-Parameter Deterministic Hybrid Native Vectorizer (384x384/256x256 -> drawing.js v1).
 
 Zero pretrained models, zero PyTorch/transformers dependencies (pure NumPy + OpenCV).
-Upgrades over v1 for razor-sharp focal details (eyes, beaks, whiskers, specular highlights):
+Designed for fast, sharp focal details (eyes, beaks, whiskers, specular highlights):
   - Native 384x384 support (no premature 384 -> 256 downsampling)
   - Deterministic focal saliency weighting (border color-contrast + gentle center prior) so repetitive
     high-frequency backgrounds (e.g. birch trees) don't steal strokes from the focal subject
