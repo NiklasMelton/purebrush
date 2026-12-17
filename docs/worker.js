@@ -18,7 +18,14 @@ let sessUnet = null;
 let sessVae = null;
 let activeBackend = "wasm";
 let loadedBaseUrl = null;
+let loadedTier = null;
 let loadTimeS = 0;
+
+const MODEL_TIERS = {
+  small:  { tePgq: "text_encoder.onnx_data.pgq",      unetPgq: "unet_q4.onnx_data.pgq",   label: "Small (556 MB)" },
+  medium: { tePgq: "text_encoder.onnx_data.pgq",      unetPgq: "unet.onnx_data.pgq",      label: "Medium (816 MB)" },
+  large:  { tePgq: "text_encoder_int8.onnx_data.pgq", unetPgq: "unet_int8.onnx_data.pgq", label: "Large (988 MB)" },
+};
 
 function post(type, payload = {}) {
   self.postMessage({ type, ...payload });
@@ -155,14 +162,26 @@ async function createSession(modelBytes, preferWebGPU, label, externalData = nul
   }
 }
 
-async function loadModels({ modelBaseUrl, tokenizerUrl, forceWasm = false }) {
+async function loadModels({ modelBaseUrl, tokenizerUrl, modelSize = "medium", forceWasm = false }) {
   const t0 = performance.now();
   const base = modelBaseUrl.replace(/\/+$/, "");
+  const tierKey = MODEL_TIERS[modelSize] ? modelSize : "medium";
+  const tier = MODEL_TIERS[tierKey];
 
-  if (sessText && sessUnet && sessVae && loadedBaseUrl === base) {
-    post("ready", { device: activeBackend === "webgpu" ? "WebGPU (Browser GPU)" : "WebAssembly (Browser CPU)", load_time_s: loadTimeS });
+  if (sessText && sessUnet && sessVae && loadedBaseUrl === base && loadedTier === tierKey) {
+    post("ready", {
+      device: activeBackend === "webgpu" ? "WebGPU (Browser GPU)" : "WebAssembly (Browser CPU)",
+      load_time_s: loadTimeS,
+      tier: tierKey,
+    });
     return;
   }
+
+  // Release any previously loaded sessions before switching tiers
+  sessText = null;
+  sessUnet = null;
+  sessVae = null;
+  loadedTier = null;
 
   post("status", { message: "Loading ONNX Runtime Web..." });
   if (!ort) {
@@ -185,7 +204,7 @@ async function loadModels({ modelBaseUrl, tokenizerUrl, forceWasm = false }) {
 
   // Load, unpack PGQ -> FP16, and initialize each model sequentially to minimize peak RAM
   let teBytes = await fetchWithCacheAndProgress(`${base}/text_encoder.onnx`, "CLIP Text Encoder Graph", 1, 5);
-  let tePgq = await fetchWithCacheAndProgress(`${base}/text_encoder.onnx_data.pgq`, "CLIP Text Encoder Weights", 2, 5);
+  let tePgq = await fetchWithCacheAndProgress(`${base}/${tier.tePgq}`, `CLIP Weights (${tier.label})`, 2, 5);
   post("status", { message: "Unpacking & initializing CLIP Text Encoder..." });
   let teData = unpackPGQ(tePgq);
   tePgq = null;
@@ -203,7 +222,7 @@ async function loadModels({ modelBaseUrl, tokenizerUrl, forceWasm = false }) {
   sessVae = rVae.sess;
 
   let unetBytes = await fetchWithCacheAndProgress(`${base}/unet.onnx`, "PaintGPT UNet Graph", 4, 5);
-  let unetPgq = await fetchWithCacheAndProgress(`${base}/unet.onnx_data.pgq`, "PaintGPT UNet Weights", 5, 5);
+  let unetPgq = await fetchWithCacheAndProgress(`${base}/${tier.unetPgq}`, `UNet Weights (${tier.label})`, 5, 5);
   post("status", { message: "Unpacking & initializing PaintGPT UNet..." });
   let unetData = unpackPGQ(unetPgq);
   unetPgq = null;
@@ -216,11 +235,13 @@ async function loadModels({ modelBaseUrl, tokenizerUrl, forceWasm = false }) {
   sessUnet = rUnet.sess;
   activeBackend = rUnet.ep;
   loadedBaseUrl = base;
+  loadedTier = tierKey;
   loadTimeS = Math.round(((performance.now() - t0) / 1000) * 100) / 100;
 
   post("ready", {
     device: activeBackend === "webgpu" ? "WebGPU (Browser GPU)" : "WebAssembly (Browser CPU)",
     load_time_s: loadTimeS,
+    tier: tierKey,
   });
 }
 

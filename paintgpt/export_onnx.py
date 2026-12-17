@@ -208,14 +208,14 @@ def convert_model_weights_to_int8(onnx_path: Path, out_path: Path) -> None:
     onnx.save(model, str(out_path))
 
 
-def pack_external_data_pgq(onnx_path: Path, ext_data_path: Path, pgq_path: Path) -> None:
+def pack_external_data_pgq(onnx_path: Path, ext_data_path: Path, pgq_path: Path, pgq_mode: str = "mixed") -> None:
     """
-    Compress an FP16 ONNX external-data file into PGQ1 format (Mixed Q4_0-Linear / INT8-Conv2d):
-      - 2D FP16 initializers (>=256 elems)  -> codec 2: Block-32 symmetric Q4_0 (FP16 scale + 4-bit nibbles)
-      - >=3D FP16 initializers (>=256 elems)-> codec 1: Per-channel symmetric INT8 (FP32 scale + uint8 biased +128)
-      - Everything else                     -> codec 0: Raw bytes
-    Unpacks directly back to the exact FP16 external-data byte buffer in JS (<0.5s) so WebGPU
-    executes the standard FP16 ONNX graph with zero quantized-shader bugs.
+    Compress an FP16 ONNX external-data file into PGQ1 format:
+      - pgq_mode="mixed" (Medium, ~816 MB): 2D -> Q4_0, >=3D -> INT8_PER_CH
+      - pgq_mode="q4"    (Small,  ~556 MB): all >=2D -> Q4_0
+      - pgq_mode="int8"  (Large,  ~988 MB): all >=2D -> INT8_PER_CH
+      - Everything else (<2D or <256 elems) -> RAW bytes
+    All tiers share the exact same .onnx graph and external-data byte offsets.
     """
     model = onnx.load(str(onnx_path), load_external_data=False)
     raw = ext_data_path.read_bytes()
@@ -246,7 +246,18 @@ def pack_external_data_pgq(onnx_path: Path, ext_data_path: Path, pgq_path: Path)
         buf = raw[offset : offset + length]
         n_elems = int(np.prod(dims)) if dims else 0
 
-        if dtype == TensorProto.FLOAT16 and len(dims) == 2 and n_elems >= 256:
+        use_q4 = (
+            dtype == TensorProto.FLOAT16
+            and n_elems >= 256
+            and ((pgq_mode == "q4" and len(dims) >= 2) or (pgq_mode == "mixed" and len(dims) == 2))
+        )
+        use_int8 = (
+            dtype == TensorProto.FLOAT16
+            and n_elems >= 256
+            and ((pgq_mode == "int8" and len(dims) >= 2) or (pgq_mode == "mixed" and len(dims) >= 3))
+        )
+
+        if use_q4:
             # Codec 2: Block-32 Q4_0
             arr = np.frombuffer(buf, dtype=np.float16).astype(np.float32).reshape(-1)
             blk = 32
@@ -262,7 +273,7 @@ def pack_external_data_pgq(onnx_path: Path, ext_data_path: Path, pgq_path: Path)
             n_blocks = blocks.shape[0]
             payload = struct.pack("<II", n_elems, n_blocks) + scales_f16.reshape(-1).tobytes() + packed.tobytes()
             chunks.append((offset, length, 2, payload))
-        elif dtype == TensorProto.FLOAT16 and len(dims) >= 3 and n_elems >= 256:
+        elif use_int8:
             # Codec 1: Per-channel INT8 (stored as uint8 biased by +128 for fast LUT unpack)
             arr = np.frombuffer(buf, dtype=np.float16).astype(np.float32).reshape(dims[0], -1)
             num_ch, ch_elems = arr.shape
@@ -413,9 +424,11 @@ def export_all(unet_dir: Path, base_model: str, out_dir: Path, precision: str, v
         convert_model_weights_to_fp16(te_fp32, te_out, external_data=True)
         te_ext = out_dir / "text_encoder.onnx_data"
         te_pgq = out_dir / "text_encoder.onnx_data.pgq"
-        pack_external_data_pgq(te_out, te_ext, te_pgq)
+        te_int8_pgq = out_dir / "text_encoder_int8.onnx_data.pgq"
+        pack_external_data_pgq(te_out, te_ext, te_pgq, pgq_mode="mixed")
+        pack_external_data_pgq(te_out, te_ext, te_int8_pgq, pgq_mode="int8")
         te_ext.unlink()
-        print(f"[Export] text_encoder: {te_out.stat().st_size / 1e6:.2f} MB graph + {te_pgq.stat().st_size / 1e6:.1f} MB PGQ", flush=True)
+        print(f"[Export] text_encoder: {te_out.stat().st_size / 1e6:.2f} MB graph + {te_pgq.stat().st_size / 1e6:.1f} MB Q4 / {te_int8_pgq.stat().st_size / 1e6:.1f} MB INT8", flush=True)
     elif precision == "int8":
         convert_model_weights_to_int8(te_fp32, te_out)
         print(f"[Export] text_encoder.onnx: {te_out.stat().st_size / 1e6:.1f} MB", flush=True)
@@ -474,13 +487,23 @@ def export_all(unet_dir: Path, base_model: str, out_dir: Path, precision: str, v
             dynamo=False,
         )
     if precision == "mixed_pgq":
-        print("[Export] Exporting FP16 UNet + Mixed Q4-Lin/INT8-Conv PGQ wire weights...", flush=True)
+        print("[Export] Exporting FP16 UNet + Small (Q4) / Medium (Mixed) / Large (INT8) PGQ wire weights...", flush=True)
         convert_model_weights_to_fp16(unet_fp32, unet_out, external_data=True)
         unet_ext = out_dir / "unet.onnx_data"
+        unet_q4_pgq = out_dir / "unet_q4.onnx_data.pgq"
         unet_pgq = out_dir / "unet.onnx_data.pgq"
-        pack_external_data_pgq(unet_out, unet_ext, unet_pgq)
+        unet_int8_pgq = out_dir / "unet_int8.onnx_data.pgq"
+        pack_external_data_pgq(unet_out, unet_ext, unet_q4_pgq, pgq_mode="q4")
+        pack_external_data_pgq(unet_out, unet_ext, unet_pgq, pgq_mode="mixed")
+        pack_external_data_pgq(unet_out, unet_ext, unet_int8_pgq, pgq_mode="int8")
         unet_ext.unlink()
-        print(f"[Export] unet: {unet_out.stat().st_size / 1e6:.2f} MB graph + {unet_pgq.stat().st_size / 1e6:.1f} MB PGQ", flush=True)
+        print(
+            f"[Export] unet: {unet_out.stat().st_size / 1e6:.2f} MB graph + "
+            f"Small {unet_q4_pgq.stat().st_size / 1e6:.1f} MB / "
+            f"Medium {unet_pgq.stat().st_size / 1e6:.1f} MB / "
+            f"Large {unet_int8_pgq.stat().st_size / 1e6:.1f} MB",
+            flush=True,
+        )
     elif precision == "int8":
         print("[Export] Applying per-channel INT8 weight compression to UNet...", flush=True)
         convert_model_weights_to_int8(unet_fp32, unet_out)

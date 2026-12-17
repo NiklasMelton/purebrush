@@ -344,11 +344,12 @@
         <button class="chip" data-p="Wooden fishing boats moored in a dark starry night harbor">Night Harbor</button>
       </div>
 
-      <label for="computeMode">Compute Mode</label>
+      <label for="modelSize">Model Size (WebGPU)</label>
       <div style="margin-bottom: 14px;">
-        <select id="computeMode">
-          <option value="local" selected>Local WebGPU (Browser GPU · 816 MB one-time download)</option>
-          <option value="cloud">Cloud Server (Custom HF Space / Self-Hosted · 0 MB download)</option>
+        <select id="modelSize">
+          <option value="small">Small (~556 MB · fastest download)</option>
+          <option value="medium" selected>Medium (~816 MB · balanced quality — Recommended)</option>
+          <option value="large">Large (~988 MB · maximum fidelity)</option>
         </select>
       </div>
 
@@ -390,21 +391,19 @@
       </div>
 
       <div class="status-line" id="statusLine">
-        Free Hugging Face Cloud Server (0 MB download). Stage 2 brushstrokes paint live in your browser.
+        Runs 100% locally in your browser via WebGPU. Select a model size above to load.
       </div>
 
       <details class="model-cfg">
-        <summary>Server &amp; Model Settings</summary>
+        <summary>Model Weights Source</summary>
         <div style="margin-top:8px;">
-          <label for="cloudServerUrl" style="margin-bottom:4px;">Cloud Server URL (HF Space)</label>
-          <input id="cloudServerUrl" type="text" style="font-size:12px; padding:7px 9px; margin-bottom:8px;" />
-          <label for="modelBaseUrl" style="margin-bottom:4px;">Local ONNX Weights URL (816 MB)</label>
+          <label for="modelBaseUrl" style="margin-bottom:4px;">ONNX Weights URL</label>
           <input id="modelBaseUrl" type="text" style="font-size:12px; padding:7px 9px;" />
           <div style="margin-top:6px; display:flex; align-items:center; justify-content:space-between; gap:8px;">
             <label style="display:inline-flex; align-items:center; gap:6px; margin:0; text-transform:none; letter-spacing:0;">
-              <input id="forceWasm" type="checkbox" /> Force WASM CPU (local)
+              <input id="forceWasm" type="checkbox" /> Force WASM CPU
             </label>
-            <button class="btn-sec" id="reloadModelBtn" style="padding:4px 9px;">Reload Local Weights</button>
+            <button class="btn-sec" id="reloadModelBtn" style="padding:4px 9px;">Reload Weights</button>
           </div>
         </div>
       </details>
@@ -444,19 +443,22 @@
     import { drawingSvg, strokeSvg, layeredStrokes, paper } from "./drawing.js";
 
     const DEFAULT_HF_MODELS = "https://huggingface.co/NiklasMelton/paintgpt-onnx/resolve/main";
-    const DEFAULT_HF_SERVER = "https://niklasmelton-paintgpt-server.hf.space";
     const isLocalHost = ["localhost", "127.0.0.1", "0.0.0.0"].includes(location.hostname);
     const params = new URLSearchParams(location.search);
     const defaultModelBase = params.get("models") || (isLocalHost ? "../models/paintgpt-onnx" : DEFAULT_HF_MODELS);
-    const defaultServerUrl = params.get("server") || DEFAULT_HF_SERVER;
+
+    const TIER_INFO = {
+      small:  { name: "Small",  mb: "556 MB", desc: "Fastest download (Full Q4_0 weights, ~556 MB)." },
+      medium: { name: "Medium", mb: "816 MB", desc: "Balanced quality (Mixed Q4/INT8 weights, ~816 MB)." },
+      large:  { name: "Large",  mb: "988 MB", desc: "Maximum fidelity (Full INT8 weights, ~988 MB)." },
+    };
 
     const promptEl = document.getElementById("prompt");
-    const computeModeEl = document.getElementById("computeMode");
+    const modelSizeEl = document.getElementById("modelSize");
     const detailEl = document.getElementById("detail");
     const stepsEl = document.getElementById("steps");
     const cfgEl = document.getElementById("cfg");
     const seedEl = document.getElementById("seed");
-    const cloudServerEl = document.getElementById("cloudServerUrl");
     const modelBaseEl = document.getElementById("modelBaseUrl");
     const forceWasmEl = document.getElementById("forceWasm");
     const reloadModelBtn = document.getElementById("reloadModelBtn");
@@ -477,44 +479,37 @@
     const historyWrap = document.getElementById("historyWrap");
     const historyGrid = document.getElementById("historyGrid");
 
-    cloudServerEl.value = defaultServerUrl;
     modelBaseEl.value = defaultModelBase;
-    if (params.get("server") || params.get("mode") === "cloud") computeModeEl.value = "cloud";
+    if (TIER_INFO[params.get("size")]) modelSizeEl.value = params.get("size");
 
     const worker = new Worker("./worker.js", { type: "module" });
 
     let modelReady = false;
+    let loadedTier = null;
     let localDeviceLabel = "WebGPU";
     let loading = false;
     let generating = false;
     let pendingGenerate = false;
 
-    function syncModeUI() {
+    function syncSizeUI() {
       if (generating || loading) return;
+      const tier = TIER_INFO[modelSizeEl.value] || TIER_INFO.medium;
       statusLine.classList.remove("err");
-      if (computeModeEl.value === "cloud") {
+      if (modelReady && loadedTier === modelSizeEl.value) {
         statusDot.classList.add("ready");
-        statusText.textContent = "Ready · Cloud (0 MB)";
+        statusText.textContent = `Ready · ${tier.name} · ${localDeviceLabel}`;
         genBtn.textContent = "Generate Painting";
-        genBtn.disabled = false;
-        statusLine.textContent = "Free Hugging Face Cloud Server (0 MB download, ~35–60s on free CPU). Stage 2 paints live in your browser.";
+        statusLine.textContent = `${tier.name} model ready on ${localDeviceLabel}. Click Generate Painting to paint!`;
       } else {
-        if (modelReady) {
-          statusDot.classList.add("ready");
-          statusText.textContent = `Ready · ${localDeviceLabel}`;
-          genBtn.textContent = "Generate Painting";
-          statusLine.textContent = `Local model loaded on ${localDeviceLabel}. Ready to paint (~16s)!`;
-        } else {
-          statusDot.classList.remove("ready");
-          statusText.textContent = "Local · Not loaded";
-          genBtn.textContent = "Load Local Model (816 MB) & Paint";
-          statusLine.textContent = "Local WebGPU downloads ~816 MB of compressed ONNX weights once (cached in your browser) for fast ~16s private on-device painting.";
-        }
-        genBtn.disabled = false;
+        statusDot.classList.remove("ready");
+        statusText.textContent = modelReady ? `Switch to ${tier.name}` : "Not loaded";
+        genBtn.textContent = `Load ${tier.name} (${tier.mb}) & Paint`;
+        statusLine.textContent = `${tier.desc} Runs 100% locally in your browser via WebGPU.`;
       }
+      genBtn.disabled = false;
     }
-    computeModeEl.addEventListener("change", syncModeUI);
-    syncModeUI();
+    modelSizeEl.addEventListener("change", syncSizeUI);
+    syncSizeUI();
     let currentResult = null;
     let currentSvg = "";
     let strokeQueue = [];
@@ -652,6 +647,7 @@
         type: "load",
         modelBaseUrl: resolvedModelBase,
         tokenizerUrl: resolvedTokenizer,
+        modelSize: modelSizeEl.value,
         forceWasm: forceWasmEl.checked,
       });
     }
@@ -809,13 +805,15 @@
       } else if (msg.type === "ready") {
         loading = false;
         modelReady = true;
+        loadedTier = msg.tier || modelSizeEl.value;
         localDeviceLabel = msg.device;
+        const tier = TIER_INFO[loadedTier] || TIER_INFO.medium;
         progressWrap.style.display = "none";
         statusDot.classList.add("ready");
-        statusText.textContent = `Ready · ${msg.device}`;
+        statusText.textContent = `Ready · ${tier.name} · ${msg.device}`;
         genBtn.textContent = "Generate Painting";
         genBtn.disabled = false;
-        statusLine.textContent = `Loaded on ${msg.device} in ${msg.load_time_s}s. Ready to paint!`;
+        statusLine.textContent = `Loaded ${tier.name} (${tier.mb}) on ${msg.device} in ${msg.load_time_s}s. Ready to paint!`;
         if (pendingGenerate) {
           pendingGenerate = false;
           startGenerate();
@@ -861,9 +859,7 @@
     };
 
     genBtn.addEventListener("click", () => {
-      if (computeModeEl.value === "cloud") {
-        startCloudGenerate();
-      } else if (!modelReady) {
+      if (!modelReady || loadedTier !== modelSizeEl.value) {
         pendingGenerate = true;
         startLoad();
       } else {
@@ -872,7 +868,6 @@
     });
 
     reloadModelBtn.addEventListener("click", () => {
-      computeModeEl.value = "local";
       pendingGenerate = false;
       startLoad();
     });

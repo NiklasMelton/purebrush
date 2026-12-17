@@ -14,9 +14,12 @@ MODEL_FILES = [
     "manifest.json",
     "text_encoder.onnx",
     "text_encoder.onnx_data.pgq",
+    "text_encoder_int8.onnx_data.pgq",
     "taesd_decoder.onnx",
     "unet.onnx",
+    "unet_q4.onnx_data.pgq",
     "unet.onnx_data.pgq",
+    "unet_int8.onnx_data.pgq",
 ]
 
 
