@@ -72,14 +72,26 @@ async function fetchWithCacheAndProgress(url, label, fileIndex, totalFiles) {
   }
 
   const reader = resp.body.getReader();
-  const chunks = [];
+  let out = total > 0 ? new Uint8Array(total) : null;
+  const chunks = out ? null : [];
   let loaded = 0;
   let lastEmit = 0;
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    chunks.push(value);
+    if (out) {
+      if (loaded + value.byteLength <= out.byteLength) {
+        out.set(value, loaded);
+      } else {
+        const grown = new Uint8Array(loaded + value.byteLength);
+        grown.set(out.subarray(0, loaded), 0);
+        grown.set(value, loaded);
+        out = grown;
+      }
+    } else {
+      chunks.push(value);
+    }
     loaded += value.byteLength;
     const now = performance.now();
     if (now - lastEmit > 120) {
@@ -89,14 +101,20 @@ async function fetchWithCacheAndProgress(url, label, fileIndex, totalFiles) {
   }
   post("download_progress", { label, fileIndex, totalFiles, loaded, total: total || loaded, cached: false });
 
-  const out = new Uint8Array(loaded);
-  let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.byteLength;
+  if (!out) {
+    out = new Uint8Array(loaded);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+  } else if (loaded < out.byteLength) {
+    out = out.slice(0, loaded);
   }
 
-  if (cache) {
+  // Avoid cloning >200 MB buffers into Cache API (triggers renderer OOM/IPC crash on large weights);
+  // large files still benefit from the browser's native HTTP disk cache.
+  if (cache && loaded <= 200 * 1024 * 1024) {
     try {
       await cache.put(
         url,
@@ -189,6 +207,7 @@ async function loadModels({ modelBaseUrl, tokenizerUrl, forceWasm = false }) {
   post("status", { message: "Unpacking & initializing PaintGPT UNet..." });
   let unetData = unpackPGQ(unetPgq);
   unetPgq = null;
+  await new Promise((r) => setTimeout(r, 50));
   const rUnet = await createSession(unetBytes, hasWebGPU, "unet", [
     { path: "unet.onnx_data", data: unetData },
   ]);
