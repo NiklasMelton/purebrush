@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import time
 
 import numpy as np
@@ -207,6 +208,125 @@ def convert_model_weights_to_int8(onnx_path: Path, out_path: Path) -> None:
     onnx.save(model, str(out_path))
 
 
+def pack_external_data_pgq(onnx_path: Path, ext_data_path: Path, pgq_path: Path) -> None:
+    """
+    Compress an FP16 ONNX external-data file into PGQ1 format (Mixed Q4_0-Linear / INT8-Conv2d):
+      - 2D FP16 initializers (>=256 elems)  -> codec 2: Block-32 symmetric Q4_0 (FP16 scale + 4-bit nibbles)
+      - >=3D FP16 initializers (>=256 elems)-> codec 1: Per-channel symmetric INT8 (FP32 scale + uint8 biased +128)
+      - Everything else                     -> codec 0: Raw bytes
+    Unpacks directly back to the exact FP16 external-data byte buffer in JS (<0.5s) so WebGPU
+    executes the standard FP16 ONNX graph with zero quantized-shader bugs.
+    """
+    model = onnx.load(str(onnx_path), load_external_data=False)
+    raw = ext_data_path.read_bytes()
+    raw_len = len(raw)
+
+    entries = []
+    for init in model.graph.initializer:
+        if init.data_location != TensorProto.EXTERNAL:
+            continue
+        ed = {kv.key: kv.value for kv in init.external_data}
+        if ed.get("location") != ext_data_path.name:
+            continue
+        offset = int(ed.get("offset", "0"))
+        length = int(ed.get("length", "0"))
+        if length <= 0:
+            continue
+        dims = list(init.dims)
+        entries.append((offset, length, init.data_type, dims))
+
+    entries.sort(key=lambda x: x[0])
+
+    # Include any uncovered gaps as RAW so reconstruction is byte-complete
+    chunks = []
+    cursor = 0
+    for offset, length, dtype, dims in entries:
+        if offset > cursor:
+            chunks.append((cursor, offset - cursor, 0, raw[cursor:offset]))
+        buf = raw[offset : offset + length]
+        n_elems = int(np.prod(dims)) if dims else 0
+
+        if dtype == TensorProto.FLOAT16 and len(dims) == 2 and n_elems >= 256:
+            # Codec 2: Block-32 Q4_0
+            arr = np.frombuffer(buf, dtype=np.float16).astype(np.float32).reshape(-1)
+            blk = 32
+            pad = (blk - (arr.size % blk)) % blk
+            if pad:
+                arr = np.concatenate([arr, np.zeros(pad, dtype=np.float32)])
+            blocks = arr.reshape(-1, blk)
+            max_abs = np.max(np.abs(blocks), axis=1, keepdims=True)
+            scales_f16 = np.clip(np.maximum(max_abs / 7.0, 1e-6), 0.0, 65504.0).astype(np.float16)
+            scales_f32 = scales_f16.astype(np.float32)
+            q = np.clip(np.round(blocks / scales_f32), -7, 7).astype(np.int32) + 8  # [1..15]
+            packed = (q[:, 0::2] | (q[:, 1::2] << 4)).astype(np.uint8)
+            n_blocks = blocks.shape[0]
+            payload = struct.pack("<II", n_elems, n_blocks) + scales_f16.reshape(-1).tobytes() + packed.tobytes()
+            chunks.append((offset, length, 2, payload))
+        elif dtype == TensorProto.FLOAT16 and len(dims) >= 3 and n_elems >= 256:
+            # Codec 1: Per-channel INT8 (stored as uint8 biased by +128 for fast LUT unpack)
+            arr = np.frombuffer(buf, dtype=np.float16).astype(np.float32).reshape(dims[0], -1)
+            num_ch, ch_elems = arr.shape
+            max_abs = np.max(np.abs(arr), axis=1, keepdims=True)
+            scales_f32 = np.maximum(max_abs / 127.0, 1e-8).astype(np.float32)
+            q_u8 = (np.clip(np.round(arr / scales_f32), -127, 127).astype(np.int32) + 128).astype(np.uint8)
+            payload = struct.pack("<II", num_ch, ch_elems) + scales_f32.reshape(-1).tobytes() + q_u8.tobytes()
+            chunks.append((offset, length, 1, payload))
+        else:
+            chunks.append((offset, length, 0, buf))
+        cursor = offset + length
+
+    if cursor < raw_len:
+        chunks.append((cursor, raw_len - cursor, 0, raw[cursor:raw_len]))
+
+    with pgq_path.open("wb") as f:
+        f.write(b"PGQ1")
+        f.write(struct.pack("<II", raw_len, len(chunks)))
+        for offset, length, codec, payload in chunks:
+            f.write(struct.pack("<IIB", offset, length, codec))
+            f.write(payload)
+
+
+def unpack_external_data_pgq(pgq_path: Path, out_ext_path: Path) -> None:
+    """Reference Python unpacker for PGQ1 -> FP16 external-data file (used for parity verification)."""
+    data = pgq_path.read_bytes()
+    assert data[:4] == b"PGQ1", "Invalid PGQ1 magic"
+    raw_len, num_chunks = struct.unpack_from("<II", data, 4)
+    out = bytearray(raw_len)
+    pos = 12
+    for _ in range(num_chunks):
+        offset, length, codec = struct.unpack_from("<IIB", data, pos)
+        pos += 9
+        if codec == 0:
+            out[offset : offset + length] = data[pos : pos + length]
+            pos += length
+        elif codec == 1:
+            num_ch, ch_elems = struct.unpack_from("<II", data, pos)
+            pos += 8
+            scales = np.frombuffer(data, dtype=np.float32, count=num_ch, offset=pos).reshape(num_ch, 1)
+            pos += num_ch * 4
+            q_u8 = np.frombuffer(data, dtype=np.uint8, count=num_ch * ch_elems, offset=pos).reshape(num_ch, ch_elems)
+            pos += num_ch * ch_elems
+            dq = ((q_u8.astype(np.float32) - 128.0) * scales).astype(np.float16).tobytes()
+            out[offset : offset + length] = dq
+        elif codec == 2:
+            n_elems, n_blocks = struct.unpack_from("<II", data, pos)
+            pos += 8
+            scales = np.frombuffer(data, dtype=np.float16, count=n_blocks, offset=pos).astype(np.float32).reshape(n_blocks, 1)
+            pos += n_blocks * 2
+            packed = np.frombuffer(data, dtype=np.uint8, count=n_blocks * 16, offset=pos).reshape(n_blocks, 16)
+            pos += n_blocks * 16
+            lo = (packed & 0x0F).astype(np.float32) - 8.0
+            hi = ((packed >> 4) & 0x0F).astype(np.float32) - 8.0
+            unpacked = np.empty((n_blocks, 32), dtype=np.float32)
+            unpacked[:, 0::2] = lo
+            unpacked[:, 1::2] = hi
+            dq = (unpacked * scales).reshape(-1)[:n_elems].astype(np.float16).tobytes()
+            out[offset : offset + length] = dq
+        else:
+            raise ValueError(f"Unknown PGQ codec {codec}")
+    out_ext_path.write_bytes(out)
+
+
 def convert_model_weights_to_fp16(onnx_path: Path, out_path: Path, external_data: bool = False) -> None:
     model = onnx.load(str(onnx_path), load_external_data=True)
     model = convert_model_proto_to_fp16(model)
@@ -289,15 +409,25 @@ def export_all(unet_dir: Path, base_model: str, out_dir: Path, precision: str, v
             opset_version=17,
             dynamo=False,
         )
-    if precision == "int8":
+    if precision == "mixed_pgq":
+        convert_model_weights_to_fp16(te_fp32, te_out, external_data=True)
+        te_ext = out_dir / "text_encoder.onnx_data"
+        te_pgq = out_dir / "text_encoder.onnx_data.pgq"
+        pack_external_data_pgq(te_out, te_ext, te_pgq)
+        te_ext.unlink()
+        print(f"[Export] text_encoder: {te_out.stat().st_size / 1e6:.2f} MB graph + {te_pgq.stat().st_size / 1e6:.1f} MB PGQ", flush=True)
+    elif precision == "int8":
         convert_model_weights_to_int8(te_fp32, te_out)
+        print(f"[Export] text_encoder.onnx: {te_out.stat().st_size / 1e6:.1f} MB", flush=True)
     elif precision == "q4":
         quantize_linear_q4_and_fp16(te_fp32, te_out)
+        print(f"[Export] text_encoder.onnx: {te_out.stat().st_size / 1e6:.1f} MB", flush=True)
     elif precision == "fp16":
         convert_model_weights_to_fp16(te_fp32, te_out)
+        print(f"[Export] text_encoder.onnx: {te_out.stat().st_size / 1e6:.1f} MB", flush=True)
     else:
         shutil.copy2(te_fp32, te_out)
-    print(f"[Export] text_encoder.onnx: {te_out.stat().st_size / 1e6:.1f} MB", flush=True)
+        print(f"[Export] text_encoder.onnx: {te_out.stat().st_size / 1e6:.1f} MB", flush=True)
 
     # 3. Export TAESD Decoder
     vae_fp32 = tmp_dir / "taesd_decoder_fp32.onnx"
@@ -315,7 +445,7 @@ def export_all(unet_dir: Path, base_model: str, out_dir: Path, precision: str, v
             opset_version=17,
             dynamo=False,
         )
-    if precision in ("int8", "fp16", "q4"):
+    if precision in ("mixed_pgq", "int8", "fp16", "q4"):
         convert_model_weights_to_fp16(vae_fp32, vae_out)
     else:
         shutil.copy2(vae_fp32, vae_out)
@@ -343,20 +473,31 @@ def export_all(unet_dir: Path, base_model: str, out_dir: Path, precision: str, v
             opset_version=17,
             dynamo=False,
         )
-    if precision == "int8":
+    if precision == "mixed_pgq":
+        print("[Export] Exporting FP16 UNet + Mixed Q4-Lin/INT8-Conv PGQ wire weights...", flush=True)
+        convert_model_weights_to_fp16(unet_fp32, unet_out, external_data=True)
+        unet_ext = out_dir / "unet.onnx_data"
+        unet_pgq = out_dir / "unet.onnx_data.pgq"
+        pack_external_data_pgq(unet_out, unet_ext, unet_pgq)
+        unet_ext.unlink()
+        print(f"[Export] unet: {unet_out.stat().st_size / 1e6:.2f} MB graph + {unet_pgq.stat().st_size / 1e6:.1f} MB PGQ", flush=True)
+    elif precision == "int8":
         print("[Export] Applying per-channel INT8 weight compression to UNet...", flush=True)
         convert_model_weights_to_int8(unet_fp32, unet_out)
+        print(f"[Export] unet.onnx: {unet_out.stat().st_size / 1e6:.1f} MB", flush=True)
     elif precision == "q4":
         print("[Export] Applying 4-bit MatMulNBits + FP16 weight compression to UNet...", flush=True)
         quantize_linear_q4_and_fp16(unet_fp32, unet_out)
+        print(f"[Export] unet.onnx: {unet_out.stat().st_size / 1e6:.1f} MB", flush=True)
     elif precision == "fp16":
         print("[Export] Applying FP16 weight compression to UNet (with external data for browser WASM safety)...", flush=True)
         convert_model_weights_to_fp16(unet_fp32, unet_out, external_data=True)
+        unet_ext = out_dir / "unet.onnx_data"
+        unet_total_mb = (unet_out.stat().st_size + (unet_ext.stat().st_size if unet_ext.exists() else 0)) / 1e6
+        print(f"[Export] unet.onnx: {unet_out.stat().st_size / 1e6:.1f} MB (total with external data: {unet_total_mb:.1f} MB)", flush=True)
     else:
         shutil.copy2(unet_fp32, unet_out)
-    unet_ext = out_dir / "unet.onnx_data"
-    unet_total_mb = (unet_out.stat().st_size + (unet_ext.stat().st_size if unet_ext.exists() else 0)) / 1e6
-    print(f"[Export] unet.onnx: {unet_out.stat().st_size / 1e6:.1f} MB (total with external data: {unet_total_mb:.1f} MB)", flush=True)
+        print(f"[Export] unet.onnx: {unet_out.stat().st_size / 1e6:.1f} MB", flush=True)
 
     # Clean up temporary FP32 files
     shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -365,35 +506,47 @@ def export_all(unet_dir: Path, base_model: str, out_dir: Path, precision: str, v
     parity = {}
     if verify:
         print("[Verify] Checking ONNX Runtime parity against PyTorch...", flush=True)
-        sess_te = ort.InferenceSession(str(te_out), providers=["CPUExecutionProvider"])
-        sess_unet = ort.InferenceSession(str(unet_out), providers=["CPUExecutionProvider"])
-        sess_vae = ort.InferenceSession(str(vae_out), providers=["CPUExecutionProvider"])
+        temp_unpacked = []
+        if precision == "mixed_pgq":
+            for stem in ("text_encoder", "unet"):
+                ext_p = out_dir / f"{stem}.onnx_data"
+                unpack_external_data_pgq(out_dir / f"{stem}.onnx_data.pgq", ext_p)
+                temp_unpacked.append(ext_p)
+        try:
+            sess_te = ort.InferenceSession(str(te_out), providers=["CPUExecutionProvider"])
+            sess_unet = ort.InferenceSession(str(unet_out), providers=["CPUExecutionProvider"])
+            sess_vae = ort.InferenceSession(str(vae_out), providers=["CPUExecutionProvider"])
 
-        ids = tokenizer("A red barn in a sunlit meadow", padding="max_length", max_length=77, truncation=True, return_tensors="pt").input_ids.to(torch.int32)
-        with torch.inference_mode():
-            pt_te = text_encoder(ids.to(torch.long))[0].numpy()
-        ort_te = sess_te.run(None, {"input_ids": ids.numpy()})[0]
-        te_mae = float(np.abs(pt_te - ort_te).mean())
+            ids = tokenizer("A red barn in a sunlit meadow", padding="max_length", max_length=77, truncation=True, return_tensors="pt").input_ids.to(torch.int32)
+            with torch.inference_mode():
+                pt_te = text_encoder(ids.to(torch.long))[0].numpy()
+            ort_te = sess_te.run(None, {"input_ids": ids.numpy()})[0]
+            te_mae = float(np.abs(pt_te - ort_te).mean())
 
-        lat = torch.randn((1, 4, 64, 64), dtype=torch.float32)
-        t_val = torch.tensor([500.0], dtype=torch.float32)
-        enc = torch.from_numpy(pt_te)
-        with torch.inference_mode():
-            pt_unet = unet(lat, t_val, encoder_hidden_states=enc, return_dict=False)[0].numpy()
-            pt_vae = taesd.decoder(lat).numpy()
-        ort_unet = sess_unet.run(None, {"sample": lat.numpy(), "timestep": t_val.numpy(), "encoder_hidden_states": enc.numpy()})[0]
-        ort_vae = sess_vae.run(None, {"latent": lat.numpy()})[0]
-        unet_mae = float(np.abs(pt_unet - ort_unet).mean())
-        vae_mae = float(np.abs(pt_vae - ort_vae).mean())
-        parity = {"text_encoder_mae": round(te_mae, 5), "unet_mae": round(unet_mae, 5), "taesd_mae": round(vae_mae, 5)}
-        print(f"[Verify] Parity MAE: {parity}", flush=True)
+            lat = torch.randn((1, 4, 64, 64), dtype=torch.float32)
+            t_val = torch.tensor([500.0], dtype=torch.float32)
+            enc = torch.from_numpy(pt_te)
+            with torch.inference_mode():
+                pt_unet = unet(lat, t_val, encoder_hidden_states=enc, return_dict=False)[0].numpy()
+                pt_vae = taesd.decoder(lat).numpy()
+            ort_unet = sess_unet.run(None, {"sample": lat.numpy(), "timestep": t_val.numpy(), "encoder_hidden_states": enc.numpy()})[0]
+            ort_vae = sess_vae.run(None, {"latent": lat.numpy()})[0]
+            unet_mae = float(np.abs(pt_unet - ort_unet).mean())
+            vae_mae = float(np.abs(pt_vae - ort_vae).mean())
+            parity = {"text_encoder_mae": round(te_mae, 5), "unet_mae": round(unet_mae, 5), "taesd_mae": round(vae_mae, 5)}
+            print(f"[Verify] Parity MAE: {parity}", flush=True)
+        finally:
+            for p in temp_unpacked:
+                if p.exists():
+                    p.unlink()
 
     # 6. Write manifest.json
     files_info = {}
     total_bytes = 0
     file_list = ["text_encoder.onnx", "unet.onnx", "taesd_decoder.onnx"]
-    if (out_dir / "unet.onnx_data").exists():
-        file_list.append("unet.onnx_data")
+    for extra in ("text_encoder.onnx_data", "text_encoder.onnx_data.pgq", "unet.onnx_data", "unet.onnx_data.pgq"):
+        if (out_dir / extra).exists():
+            file_list.append(extra)
     for name in file_list:
         p = out_dir / name
         sz = p.stat().st_size
@@ -428,7 +581,7 @@ def main():
     ap.add_argument("--unet-dir", default=str(REPO_ROOT / "models" / "paintgpt-unet"))
     ap.add_argument("--base-model", default="Lykon/dreamshaper-8")
     ap.add_argument("--out-dir", default=str(REPO_ROOT / "models" / "paintgpt-onnx"))
-    ap.add_argument("--precision", default="fp16", choices=["fp16", "int8", "q4", "fp32"])
+    ap.add_argument("--precision", default="mixed_pgq", choices=["mixed_pgq", "fp16", "int8", "q4", "fp32"])
     ap.add_argument("--no-verify", action="store_true")
     args = ap.parse_args()
     export_all(Path(args.unet_dir), args.base_model, Path(args.out_dir), args.precision, not args.no_verify)

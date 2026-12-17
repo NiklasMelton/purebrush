@@ -57,16 +57,16 @@ Then open [http://127.0.0.1:7860](http://127.0.0.1:7860) in your browser.
 
 The [`docs/`](docs/) directory contains a zero-backend static web demo that runs both Stage 1 (quantized ONNX via ONNX Runtime Web / WebGPU) and Stage 2 (pure-brushstroke differentiable vectorizer in pure JS) entirely in the visitor's browser:
 
-1. Export the FP16 Stage-1 ONNX weights (~1.97 GB total):
+1. Export the compressed Stage-1 ONNX weights (~815 MB total, Mixed Q4-Linear / INT8-Conv2d PGQ → unpacked to FP16 in browser):
    ```bash
-   python3 paintgpt/export_onnx.py --unet-dir models/paintgpt-unet --base-model Lykon/dreamshaper-8 --out-dir models/paintgpt-onnx --precision fp16
+   python3 paintgpt/export_onnx.py --unet-dir models/paintgpt-unet --base-model Lykon/dreamshaper-8 --out-dir models/paintgpt-onnx --precision mixed_pgq
    ```
 2. Test locally from the repository root:
    ```bash
    python3 -m http.server 8000
    ```
    Then open [http://127.0.0.1:8000/docs/](http://127.0.0.1:8000/docs/) (automatically loads `../models/paintgpt-onnx/`).
-3. For GitHub Pages: enable Pages from the `main` branch `/docs` folder, and upload the 4 model files in `models/paintgpt-onnx/` (`text_encoder.onnx`, `taesd_decoder.onnx`, `unet.onnx`, and `unet.onnx_data`) to a public Hugging Face Hub repo (default expected URL: `https://huggingface.co/NiklasMelton/paintgpt-onnx/resolve/main`, or override via `?models=<url>`).
+3. For GitHub Pages: enable Pages from the `main` branch `/docs` folder, and upload the 5 model files in `models/paintgpt-onnx/` (`text_encoder.onnx`, `text_encoder.onnx_data.pgq`, `taesd_decoder.onnx`, `unet.onnx`, and `unet.onnx_data.pgq`) to a public Hugging Face Hub repo (default expected URL: `https://huggingface.co/NiklasMelton/paintgpt-onnx/resolve/main`, or override via `?models=<url>`).
 
 ## CLI Usage
 

@@ -5,9 +5,10 @@
 import { ClipTokenizer } from "./clip_tokenizer.js";
 import { DDIMTrailingScheduler } from "./ddim_scheduler.js";
 import { vectorizeImageDiff } from "./diff_vectorizer.js";
+import { unpackPGQ } from "./pgq_unpack.js";
 
 const ORT_CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";
-const CACHE_NAME = "paintgpt-onnx-v5";
+const CACHE_NAME = "paintgpt-onnx-v6";
 const IS_LOCAL = typeof location !== "undefined" && ["localhost", "127.0.0.1", "0.0.0.0"].includes(location.hostname);
 
 let ort = null;
@@ -164,27 +165,35 @@ async function loadModels({ modelBaseUrl, tokenizerUrl, forceWasm = false }) {
     tokenizer = new ClipTokenizer(await tokResp.json());
   }
 
-  // Load and initialize each model sequentially so raw weight buffers can be GC'd before the next loads
-  let teBytes = await fetchWithCacheAndProgress(`${base}/text_encoder.onnx`, "CLIP Text Encoder", 1, 4);
-  post("status", { message: "Initializing CLIP Text Encoder..." });
-  const rTe = await createSession(teBytes, hasWebGPU, "text_encoder");
+  // Load, unpack PGQ -> FP16, and initialize each model sequentially to minimize peak RAM
+  let teBytes = await fetchWithCacheAndProgress(`${base}/text_encoder.onnx`, "CLIP Text Encoder Graph", 1, 5);
+  let tePgq = await fetchWithCacheAndProgress(`${base}/text_encoder.onnx_data.pgq`, "CLIP Text Encoder Weights", 2, 5);
+  post("status", { message: "Unpacking & initializing CLIP Text Encoder..." });
+  let teData = unpackPGQ(tePgq);
+  tePgq = null;
+  const rTe = await createSession(teBytes, hasWebGPU, "text_encoder", [
+    { path: "text_encoder.onnx_data", data: teData },
+  ]);
   teBytes = null;
+  teData = null;
   sessText = rTe.sess;
 
-  let vaeBytes = await fetchWithCacheAndProgress(`${base}/taesd_decoder.onnx`, "TAESD Decoder", 2, 4);
+  let vaeBytes = await fetchWithCacheAndProgress(`${base}/taesd_decoder.onnx`, "TAESD Decoder", 3, 5);
   post("status", { message: "Initializing TAESD Decoder..." });
   const rVae = await createSession(vaeBytes, hasWebGPU, "taesd_decoder");
   vaeBytes = null;
   sessVae = rVae.sess;
 
-  let unetBytes = await fetchWithCacheAndProgress(`${base}/unet.onnx`, "PaintGPT UNet Graph", 3, 4);
-  let unetDataBytes = await fetchWithCacheAndProgress(`${base}/unet.onnx_data`, "PaintGPT UNet Weights", 4, 4);
-  post("status", { message: "Initializing PaintGPT UNet..." });
+  let unetBytes = await fetchWithCacheAndProgress(`${base}/unet.onnx`, "PaintGPT UNet Graph", 4, 5);
+  let unetPgq = await fetchWithCacheAndProgress(`${base}/unet.onnx_data.pgq`, "PaintGPT UNet Weights", 5, 5);
+  post("status", { message: "Unpacking & initializing PaintGPT UNet..." });
+  let unetData = unpackPGQ(unetPgq);
+  unetPgq = null;
   const rUnet = await createSession(unetBytes, hasWebGPU, "unet", [
-    { path: "unet.onnx_data", data: unetDataBytes },
+    { path: "unet.onnx_data", data: unetData },
   ]);
   unetBytes = null;
-  unetDataBytes = null;
+  unetData = null;
   sessUnet = rUnet.sess;
   activeBackend = rUnet.ep;
   loadedBaseUrl = base;
