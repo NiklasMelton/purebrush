@@ -22,6 +22,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from paintgpt.diff_raster_cpu import is_available as _cpu_raster_available, render_strokes_diff_cpu
 from paintgpt.plan_vectorizer import (
     compute_focal_weight,
     compute_pseudo_depth,
@@ -54,12 +55,21 @@ def _make_grid(res: int, device: torch.device) -> torch.Tensor:
     return torch.stack([xx, yy], dim=-1).view(res * res, 2)
 
 
+_SOBEL_CACHE = {}
+
+
 def _sobel_grads(img_hwc: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    key = (img_hwc.device, img_hwc.dtype)
+    kernels = _SOBEL_CACHE.get(key)
+    if kernels is None:
+        kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], dtype=img_hwc.dtype, device=img_hwc.device)
+        ky = kx.transpose(-1, -2)
+        kx = kx.view(1, 1, 3, 3).repeat(3, 1, 1, 1)
+        ky = ky.view(1, 1, 3, 3).repeat(3, 1, 1, 1)
+        kernels = (kx, ky)
+        _SOBEL_CACHE[key] = kernels
+    kx, ky = kernels
     x = img_hwc.permute(2, 0, 1).unsqueeze(0)
-    kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], dtype=img_hwc.dtype, device=img_hwc.device)
-    ky = kx.transpose(-1, -2)
-    kx = kx.view(1, 1, 3, 3).repeat(3, 1, 1, 1)
-    ky = ky.view(1, 1, 3, 3).repeat(3, 1, 1, 1)
     return F.conv2d(x, kx, padding=1, groups=3), F.conv2d(x, ky, padding=1, groups=3)
 
 
@@ -112,6 +122,11 @@ def _render_strokes_diff(
 
     a = pts[:, :-1, :]
     b = pts[:, 1:, :]
+
+    # Fast exact tile-parallel C++17 path on CPU (100% mathematically equivalent)
+    if ctrl_pts.device.type == "cpu" and _cpu_raster_available():
+        return render_strokes_diff_cpu(a, b, r_seg, colors, alphas, softness, bg)
+
     ab = b - a
     ab2 = (ab * ab).sum(-1).clamp_min(1e-5)
 
@@ -153,20 +168,32 @@ def _init_stage_strokes(target_np, base_np, n_strokes, stage_name, device, seed,
     edge_mag = np.sqrt(gx_img * gx_img + gy_img * gy_img)
     edge_mag = edge_mag / max(1e-4, float(edge_mag.max()))
 
+    edge_boost = (0.20 + 2.5 * edge_mag).astype(np.float32)
     rng = np.random.default_rng(seed)
     ctrls, cols, w_logits, softs, alps, press = [], [], [], [], [], []
-    err_work = err.copy()
+    err_work = err.astype(np.float32, copy=True)
+
+    # Precompute small local Gaussian suppression kernel per stage radius
+    rad_map = {"broad": 9.0, "mid": 4.5, "fine": 2.4, "micro": 1.2}
+    rad = rad_map[stage_name]
+    r_win = int(math.ceil(3.5 * rad))
+    ky_off, kx_off = np.ogrid[-r_win : r_win + 1, -r_win : r_win + 1]
+    gauss_damp = (1.0 - 0.72 * np.exp(-(ky_off * ky_off + kx_off * kx_off) / (2.0 * rad * rad))).astype(np.float32)
 
     for idx_s in range(n_strokes):
         if stage_name in ("fine", "micro") and idx_s < int(0.65 * n_strokes):
-            score_map = (err_work * (0.20 + 2.5 * edge_mag)) ** 2
+            score_map = (err_work * edge_boost) ** 2
         else:
             score_map = err_work ** 2
         p = score_map.ravel()
-        if p.sum() < 1e-8:
+        cdf = np.cumsum(p, dtype=np.float64)
+        total = float(cdf[-1])
+        if total < 1e-8:
             yi, xi = int(rng.integers(0, H)), int(rng.integers(0, W))
         else:
-            idx = int(rng.choice(len(p), p=p / p.sum()))
+            idx = int(np.searchsorted(cdf, rng.random() * total, side="right"))
+            if idx >= len(p):
+                idx = len(p) - 1
             yi, xi = divmod(idx, W)
 
         x, y = (xi + 0.5) * 100.0 / W, (yi + 0.5) * 100.0 / H
@@ -178,28 +205,24 @@ def _init_stage_strokes(target_np, base_np, n_strokes, stage_name, device, seed,
             softs.append(0.45)
             alps.append(0.68)
             press.append(1.0)
-            rad = 9.0
         elif stage_name == "mid":
             span = float(rng.uniform(4.5, 11.0))
             w_logits.append([-4.0, 1.5, 1.0, -5.0])  # {3, 7}
             softs.append(0.24)
             alps.append(0.72)
             press.append(1.0)
-            rad = 4.5
         elif stage_name == "fine":
             span = float(rng.uniform(1.8, 5.2))
             w_logits.append([1.5, 1.0, -5.0, -6.0])  # {1, 3}
             softs.append(0.10)
             alps.append(0.85)
             press.append(1.0)
-            rad = 2.4
         else:  # micro: ultra-short tiny dabs & crisp hairlines for 2-3px eyes, pupils, noses
             span = float(rng.uniform(0.35, 1.8))
             w_logits.append([4.0, -5.0, -6.0, -6.0])  # {1}
             softs.append(0.0)
             alps.append(0.95)
             press.append(0.25)
-            rad = 1.2
 
         dx, dy = math.cos(ang) * span * 0.5, math.sin(ang) * span * 0.5
         ctrls.append([
@@ -209,8 +232,9 @@ def _init_stage_strokes(target_np, base_np, n_strokes, stage_name, device, seed,
             [x + dx, y + dy],
         ])
         cols.append(target_np[yi, xi])
-        yy, xx = np.ogrid[:H, :W]
-        err_work *= 1.0 - 0.72 * np.exp(-((yy - yi) ** 2 + (xx - xi) ** 2) / (2.0 * rad * rad))
+        y0, y1 = max(0, yi - r_win), min(H, yi + r_win + 1)
+        x0, x1 = max(0, xi - r_win), min(W, xi + r_win + 1)
+        err_work[y0:y1, x0:x1] *= gauss_damp[y0 - yi + r_win : y1 - yi + r_win, x0 - xi + r_win : x1 - xi + r_win]
 
     return (
         torch.tensor(ctrls, dtype=torch.float32, device=device),

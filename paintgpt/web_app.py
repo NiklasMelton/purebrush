@@ -125,13 +125,10 @@ class PaintGPTEngine:
                 arr_256 = np.asarray(plan_pil.resize((256, 256), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
                 doc, v_stats = vectorize_image(arr_256, VectorizerConfig(target_strokes=512), on_strokes=on_strokes)
             elif mode == "pure_cpu":
-                dcfg = DiffVectorizerConfig(
-                    n_broad=80, broad_steps=35,
-                    n_mid=140, mid_steps=35,
-                    n_fine=180, fine_steps=35,
-                    n_micro=260, micro_steps=40,
+                doc, v_stats = vectorize_image_diff(
+                    arr, device=self.device, cfg=DiffVectorizerConfig(),
+                    on_strokes=on_strokes, on_progress=on_progress,
                 )
-                doc, v_stats = vectorize_image_diff(arr, device=self.device, cfg=dcfg, on_strokes=on_strokes, on_progress=on_progress)
             else:  # "sharp" (default Det-900 @ 384px)
                 doc, v_stats = vectorize_image(arr, VectorizerConfig(target_strokes=900), on_strokes=on_strokes)
             t2 = time.perf_counter()
