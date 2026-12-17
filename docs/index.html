@@ -347,8 +347,8 @@
       <label for="computeMode">Compute Mode</label>
       <div style="margin-bottom: 14px;">
         <select id="computeMode">
-          <option value="cloud" selected>Cloud Server (Free HF · 0 MB download)</option>
-          <option value="local">Local WebGPU (Browser GPU · 816 MB one-time download)</option>
+          <option value="local" selected>Local WebGPU (Browser GPU · 816 MB one-time download)</option>
+          <option value="cloud">Cloud Server (Custom HF Space / Self-Hosted · 0 MB download)</option>
         </select>
       </div>
 
@@ -479,7 +479,7 @@
 
     cloudServerEl.value = defaultServerUrl;
     modelBaseEl.value = defaultModelBase;
-    if (params.get("mode") === "local") computeModeEl.value = "local";
+    if (params.get("server") || params.get("mode") === "cloud") computeModeEl.value = "cloud";
 
     const worker = new Worker("./worker.js", { type: "module" });
 
