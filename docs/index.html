@@ -1,0 +1,764 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PaintGPT — In-Browser Pure-Brushstroke Studio</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #171a23;
+      --panel-2: #1e2230;
+      --border: #2a3042;
+      --text: #eef1f7;
+      --muted: #98a2b8;
+      --accent: #6c8cff;
+      --accent-hover: #839eff;
+      --ok: #3ddc97;
+      --warn: #f6c177;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding: 16px 28px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 18px;
+      letter-spacing: -0.01em;
+    }
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .badge {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      text-decoration: none;
+    }
+    a.badge:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--warn);
+    }
+    .dot.ready { background: var(--ok); }
+    main {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 24px;
+    }
+    @media (max-width: 900px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    textarea, input[type="text"] {
+      width: 100%;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 14px;
+      line-height: 1.45;
+      font-family: inherit;
+    }
+    textarea {
+      min-height: 92px;
+      resize: vertical;
+    }
+    textarea:focus, input:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 10px 0 16px;
+    }
+    .chip {
+      background: var(--panel-2);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .chip:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .row-3 {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    select, input[type="number"] {
+      width: 100%;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+    select:focus { outline: none; border-color: var(--accent); }
+    .btn-primary {
+      width: 100%;
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 10px;
+      padding: 12px 16px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-sec {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-sec:hover:not(:disabled) { border-color: var(--accent); }
+    .btn-sec:disabled { opacity: 0.4; cursor: not-allowed; }
+    .progress-wrap {
+      margin: 10px 0 6px;
+      display: none;
+    }
+    .progress-bar-bg {
+      width: 100%;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+    .progress-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 0.12s ease;
+    }
+    .progress-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 5px;
+    }
+    details.model-cfg {
+      margin-top: 12px;
+      border-top: 1px solid var(--border);
+      padding-top: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    details.model-cfg summary {
+      cursor: pointer;
+      user-select: none;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    details.model-cfg summary:hover { color: var(--text); }
+    .canvas-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .stage-single {
+      max-width: 600px;
+      margin: 0 auto;
+    }
+    .art-box {
+      background: #12141c;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      aspect-ratio: 1 / 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      position: relative;
+    }
+    .art-box svg, .art-box img, .art-box canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: contain;
+    }
+    .art-label {
+      position: absolute;
+      top: 8px;
+      left: 8px;
+      background: rgba(15, 17, 23, 0.82);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 6px;
+      z-index: 2;
+    }
+    .placeholder {
+      color: var(--muted);
+      font-size: 14px;
+      text-align: center;
+      padding: 24px;
+      line-height: 1.5;
+    }
+    .metrics {
+      margin-top: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .metric-pill {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+    }
+    .metric-pill b { color: var(--text); }
+    .status-line {
+      margin-top: 10px;
+      font-size: 13px;
+      color: var(--muted);
+      min-height: 20px;
+      line-height: 1.4;
+    }
+    .status-line.err { color: #ff7b7b; }
+    .history {
+      margin-top: 18px;
+      border-top: 1px solid var(--border);
+      padding-top: 14px;
+    }
+    .history-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .hist-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      aspect-ratio: 1 / 1;
+      cursor: pointer;
+      background: #12141c;
+    }
+    .hist-item:hover { border-color: var(--accent); }
+    .hist-item svg { width: 100%; height: 100%; display: block; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>PaintGPT</span>
+      <span class="badge">Pure Brushstrokes · 100% In-Browser</span>
+    </div>
+    <div class="header-right">
+      <a class="badge" href="https://github.com/NiklasMelton/paintgpt" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      <div class="badge" id="statusBadge">
+        <span class="dot" id="statusDot"></span>
+        <span id="statusText">Not loaded</span>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <label for="prompt">Painting Prompt</label>
+      <textarea id="prompt" placeholder="Describe a painting scene...">A gleaming copper teapot beside two fresh lemons on a linen cloth</textarea>
+
+      <div class="chips" id="chips">
+        <button class="chip" data-p="A gleaming copper teapot beside two fresh lemons on a linen cloth">Copper Teapot</button>
+        <button class="chip" data-p="A small red-breasted robin perched on a snowy branch against a pastel winter sky">Snowy Robin</button>
+        <button class="chip" data-p="A snowy white owl perched in a quiet snowy birch forest">Snowy Owl</button>
+        <button class="chip" data-p="A red fox sitting in a quiet snowy birch forest">Red Fox</button>
+        <button class="chip" data-p="A stone cottage with a bright blue roof beside a garden path">Blue Cottage</button>
+        <button class="chip" data-p="A glass pitcher holding purple tulips on a dark wooden table">Purple Tulips</button>
+        <button class="chip" data-p="An arched stone bridge over a misty river with a glowing warm lantern">Lantern Bridge</button>
+        <button class="chip" data-p="Wooden fishing boats moored in a dark starry night harbor">Night Harbor</button>
+      </div>
+
+      <label for="detail">Brushwork Detail</label>
+      <div style="margin-bottom: 14px;">
+        <select id="detail">
+          <option value="standard">Standard (~900 strokes · fastest)</option>
+          <option value="high" selected>High (~1,240 strokes · sharper fine detail)</option>
+          <option value="ultra">Ultra (~1,650 strokes @ 320px · maximum detail)</option>
+        </select>
+      </div>
+
+      <div class="row-3">
+        <div>
+          <label for="steps">Steps</label>
+          <input id="steps" type="number" min="4" max="20" value="8" />
+        </div>
+        <div>
+          <label for="cfg">CFG</label>
+          <input id="cfg" type="number" min="1" max="10" step="0.5" value="1.0" />
+        </div>
+        <div>
+          <label for="seed">Seed</label>
+          <input id="seed" type="number" min="0" max="999999" value="2026" />
+        </div>
+      </div>
+
+      <div style="display:flex; gap:8px; margin-bottom:10px;">
+        <button class="btn-primary" id="genBtn">Load Model &amp; Paint</button>
+        <button class="btn-sec" id="randBtn" title="Randomize seed">🎲</button>
+      </div>
+
+      <div class="progress-wrap" id="progressWrap">
+        <div class="progress-bar-bg"><div class="progress-bar-fill" id="progressFill"></div></div>
+        <div class="progress-meta">
+          <span id="progressLabel">Downloading...</span>
+          <span id="progressPct">0%</span>
+        </div>
+      </div>
+
+      <div class="status-line" id="statusLine">
+        Runs locally on your GPU via WebGPU (first run downloads ~1.97 GB FP16 ONNX weights and caches them in your browser).
+      </div>
+
+      <details class="model-cfg">
+        <summary>Model Weights Source</summary>
+        <div style="margin-top:8px;">
+          <input id="modelBaseUrl" type="text" style="font-size:12px; padding:7px 9px;" />
+          <div style="margin-top:6px; display:flex; align-items:center; justify-content:space-between; gap:8px;">
+            <label style="display:inline-flex; align-items:center; gap:6px; margin:0; text-transform:none; letter-spacing:0;">
+              <input id="forceWasm" type="checkbox" /> Force WASM CPU
+            </label>
+            <button class="btn-sec" id="reloadModelBtn" style="padding:4px 9px;">Reload Weights</button>
+          </div>
+        </div>
+      </details>
+
+      <div class="history" id="historyWrap" style="display:none;">
+        <label>Recent Paintings</label>
+        <div class="history-grid" id="historyGrid"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="canvas-header">
+        <div style="font-size:13px; font-weight:600; color:var(--muted);">
+          Native <code style="color:var(--text);">drawing.js</code> Vector Painting
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button class="btn-sec" id="replayBtn" disabled>▶ Replay Strokes</button>
+          <button class="btn-sec" id="dlSvgBtn" disabled>Download SVG</button>
+          <button class="btn-sec" id="dlJsonBtn" disabled>Download JSON</button>
+        </div>
+      </div>
+
+      <div class="stage-single">
+        <div class="art-box" id="paintBox">
+          <span class="art-label">Native drawing.js Vector Painting</span>
+          <div class="placeholder">
+            Click <b>Load Model &amp; Paint</b> to run PaintGPT's pure-brushstroke pipeline directly in your browser.
+          </div>
+        </div>
+      </div>
+
+      <div class="metrics" id="metrics"></div>
+    </section>
+  </main>
+
+  <script type="module">
+    import { drawingSvg, strokeSvg, layeredStrokes, paper } from "./drawing.js";
+
+    const DEFAULT_HF_MODELS = "https://huggingface.co/NiklasMelton/paintgpt-onnx/resolve/main";
+    const isLocalHost = ["localhost", "127.0.0.1", "0.0.0.0"].includes(location.hostname);
+    const params = new URLSearchParams(location.search);
+    const defaultModelBase = params.get("models") || (isLocalHost ? "../models/paintgpt-onnx" : DEFAULT_HF_MODELS);
+
+    const promptEl = document.getElementById("prompt");
+    const detailEl = document.getElementById("detail");
+    const stepsEl = document.getElementById("steps");
+    const cfgEl = document.getElementById("cfg");
+    const seedEl = document.getElementById("seed");
+    const modelBaseEl = document.getElementById("modelBaseUrl");
+    const forceWasmEl = document.getElementById("forceWasm");
+    const reloadModelBtn = document.getElementById("reloadModelBtn");
+    const genBtn = document.getElementById("genBtn");
+    const randBtn = document.getElementById("randBtn");
+    const statusLine = document.getElementById("statusLine");
+    const statusDot = document.getElementById("statusDot");
+    const statusText = document.getElementById("statusText");
+    const progressWrap = document.getElementById("progressWrap");
+    const progressFill = document.getElementById("progressFill");
+    const progressLabel = document.getElementById("progressLabel");
+    const progressPct = document.getElementById("progressPct");
+    const paintBox = document.getElementById("paintBox");
+    const metricsEl = document.getElementById("metrics");
+    const replayBtn = document.getElementById("replayBtn");
+    const dlSvgBtn = document.getElementById("dlSvgBtn");
+    const dlJsonBtn = document.getElementById("dlJsonBtn");
+    const historyWrap = document.getElementById("historyWrap");
+    const historyGrid = document.getElementById("historyGrid");
+
+    modelBaseEl.value = defaultModelBase;
+
+    const worker = new Worker("./worker.js", { type: "module" });
+
+    let modelReady = false;
+    let loading = false;
+    let generating = false;
+    let pendingGenerate = false;
+    let currentResult = null;
+    let currentSvg = "";
+    let strokeQueue = [];
+    let paintedCount = 0;
+    let rafId = null;
+    let onQueueDrained = null;
+    let genTimer = null;
+    let tStart = 0;
+    let curPhase = "";
+    let liveCount = 0;
+    const history = [];
+
+    function initLiveSvgCanvas() {
+      paintBox.innerHTML = `
+        <span class="art-label" id="paintLabel">Native drawing.js Vector Painting · 0 strokes</span>
+        <svg id="liveSvg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+          <rect width="100" height="100" fill="${paper}"/>
+          <g id="layer-0"></g>
+          <g id="layer-1"></g>
+          <g id="layer-2"></g>
+        </svg>
+      `;
+    }
+
+    function stopPaintingLoop() {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      strokeQueue = [];
+      onQueueDrained = null;
+    }
+
+    function paintStrokeBatch(items) {
+      const byLayer = ["", "", ""];
+      let lastPhase = "";
+      for (const item of items) {
+        const layerIdx = Math.max(0, Math.min(2, item.stroke.layer ?? 0));
+        byLayer[layerIdx] += strokeSvg(item.stroke);
+        if (item.phase) lastPhase = item.phase;
+      }
+      for (let i = 0; i < 3; i++) {
+        if (byLayer[i]) {
+          const g = document.getElementById(`layer-${i}`);
+          if (g) g.insertAdjacentHTML("beforeend", byLayer[i]);
+        }
+      }
+      paintedCount += items.length;
+      const lbl = document.getElementById("paintLabel");
+      if (lbl) {
+        lbl.textContent = lastPhase
+          ? `${lastPhase} · ${paintedCount} strokes`
+          : `Native drawing.js Vector Painting · ${paintedCount} strokes`;
+      }
+    }
+
+    function startPaintingLoop() {
+      if (rafId !== null) return;
+      const tick = () => {
+        if (strokeQueue.length > 0) {
+          const batchSize = Math.max(12, Math.ceil(strokeQueue.length / 18));
+          const items = strokeQueue.splice(0, batchSize);
+          paintStrokeBatch(items);
+          rafId = requestAnimationFrame(tick);
+        } else {
+          rafId = null;
+          if (onQueueDrained) {
+            const cb = onQueueDrained;
+            onQueueDrained = null;
+            cb();
+          }
+        }
+      };
+      rafId = requestAnimationFrame(tick);
+    }
+
+    function enqueueStrokes(strokes, phaseLabel = "") {
+      for (const s of strokes) {
+        strokeQueue.push({ stroke: s, phase: phaseLabel });
+      }
+      startPaintingLoop();
+    }
+
+    function showResult(res) {
+      currentResult = res;
+      currentSvg = drawingSvg(res.doc);
+      paintBox.innerHTML = `<span class="art-label">Native drawing.js Vector Painting</span>${currentSvg}`;
+      metricsEl.innerHTML = `
+        <span class="metric-pill">Device: <b>${res.stats.device}</b></span>
+        <span class="metric-pill">Stage 1: <b>${res.timings.stage1_s}s</b></span>
+        <span class="metric-pill">Stage 2: <b>${res.timings.stage2_s}s</b></span>
+        <span class="metric-pill">Total: <b>${res.timings.total_s}s</b></span>
+        <span class="metric-pill">Strokes: <b>${res.stats.n_strokes}</b></span>
+        <span class="metric-pill">JSON: <b>${res.stats.json_kb} KB</b></span>
+      `;
+      replayBtn.disabled = false;
+      dlSvgBtn.disabled = false;
+      dlJsonBtn.disabled = false;
+    }
+
+    function addToHistory(prompt, res) {
+      history.unshift({ prompt, res });
+      if (history.length > 8) history.pop();
+      historyWrap.style.display = "block";
+      historyGrid.innerHTML = "";
+      history.forEach(item => {
+        const div = document.createElement("div");
+        div.className = "hist-item";
+        div.title = item.prompt;
+        div.innerHTML = drawingSvg(item.res.doc);
+        div.addEventListener("click", () => {
+          promptEl.value = item.prompt;
+          showResult(item.res);
+        });
+        historyGrid.appendChild(div);
+      });
+    }
+
+    function startLoad() {
+      if (loading) return;
+      loading = true;
+      modelReady = false;
+      genBtn.disabled = true;
+      statusDot.classList.remove("ready");
+      statusText.textContent = "Loading model...";
+      statusLine.classList.remove("err");
+      progressWrap.style.display = "block";
+      progressFill.style.width = "0%";
+      progressLabel.textContent = "Starting download...";
+      progressPct.textContent = "0%";
+
+      const resolvedModelBase = new URL(modelBaseEl.value.trim(), location.href).href;
+      const resolvedTokenizer = new URL("./assets/tokenizer.json", location.href).href;
+      worker.postMessage({
+        type: "load",
+        modelBaseUrl: resolvedModelBase,
+        tokenizerUrl: resolvedTokenizer,
+        forceWasm: forceWasmEl.checked,
+      });
+    }
+
+    function startGenerate() {
+      const prompt = promptEl.value.trim();
+      if (!prompt || generating) return;
+      generating = true;
+      stopPaintingLoop();
+      paintedCount = 0;
+      liveCount = 0;
+      genBtn.disabled = true;
+      replayBtn.disabled = true;
+      dlSvgBtn.disabled = true;
+      dlJsonBtn.disabled = true;
+      statusLine.classList.remove("err");
+      metricsEl.innerHTML = "";
+      initLiveSvgCanvas();
+
+      tStart = performance.now();
+      curPhase = "Stage 1: Encoding prompt...";
+      if (genTimer) clearInterval(genTimer);
+      genTimer = setInterval(() => {
+        const elapsed = ((performance.now() - tStart) / 1000).toFixed(1);
+        statusLine.textContent = `${curPhase} (${elapsed}s elapsed)`;
+      }, 200);
+
+      worker.postMessage({
+        type: "generate",
+        prompt,
+        detail: detailEl.value,
+        steps: Math.max(4, Math.min(30, Number(stepsEl.value) || 16)),
+        cfg: Math.max(1.0, Math.min(15.0, Number(cfgEl.value) || 7.5)),
+        seed: Number(seedEl.value) || 2026,
+      });
+    }
+
+    worker.onmessage = async (ev) => {
+      const msg = ev.data || {};
+      if (msg.type === "status") {
+        statusLine.textContent = msg.message;
+      } else if (msg.type === "download_progress") {
+        progressWrap.style.display = "block";
+        const pct = msg.total > 0 ? Math.min(100, Math.round((msg.loaded / msg.total) * 100)) : 0;
+        const mbDone = (msg.loaded / 1e6).toFixed(1);
+        const mbTot = msg.total > 0 ? `${(msg.total / 1e6).toFixed(1)} MB` : "...";
+        progressFill.style.width = `${pct}%`;
+        progressLabel.textContent = `[${msg.fileIndex}/${msg.totalFiles}] ${msg.label}` + (msg.cached ? "" : ` (${mbDone} / ${mbTot})`);
+        progressPct.textContent = `${pct}%`;
+      } else if (msg.type === "ready") {
+        loading = false;
+        modelReady = true;
+        progressWrap.style.display = "none";
+        statusDot.classList.add("ready");
+        statusText.textContent = `Ready · ${msg.device}`;
+        genBtn.textContent = "Generate Painting";
+        genBtn.disabled = false;
+        statusLine.textContent = `Loaded on ${msg.device} in ${msg.load_time_s}s. Ready to paint!`;
+        if (pendingGenerate) {
+          pendingGenerate = false;
+          startGenerate();
+        }
+      } else if (msg.type === "progress") {
+        if (msg.phase) {
+          curPhase = msg.phase;
+          const lbl = document.getElementById("paintLabel");
+          if (lbl && paintedCount === 0) lbl.textContent = msg.phase;
+        }
+      } else if (msg.type === "plan") {
+        curPhase = "Stage 2: Painting pure brushstrokes 1-by-1...";
+      } else if (msg.type === "strokes") {
+        const batch = msg.strokes || [];
+        liveCount += batch.length;
+        if (msg.phase) curPhase = `${msg.phase} (${liveCount} strokes)`;
+        enqueueStrokes(batch, msg.phase || "");
+      } else if (msg.type === "done") {
+        if (genTimer) { clearInterval(genTimer); genTimer = null; }
+        const res = msg;
+        if (strokeQueue.length > 0 || rafId !== null) {
+          statusLine.textContent = "Finishing final brushstrokes...";
+          await new Promise(resolve => { onQueueDrained = resolve; });
+        }
+        generating = false;
+        genBtn.disabled = false;
+        showResult(res);
+        addToHistory(promptEl.value.trim(), res);
+        statusLine.textContent = `Done in ${res.timings.total_s}s (${res.stats.n_strokes} native brushstrokes).`;
+      } else if (msg.type === "error") {
+        if (genTimer) { clearInterval(genTimer); genTimer = null; }
+        stopPaintingLoop();
+        loading = false;
+        generating = false;
+        pendingGenerate = false;
+        progressWrap.style.display = "none";
+        genBtn.disabled = false;
+        statusDot.classList.remove("ready");
+        if (!modelReady) statusText.textContent = "Load Error";
+        statusLine.textContent = `Error: ${msg.error}`;
+        statusLine.classList.add("err");
+      }
+    };
+
+    genBtn.addEventListener("click", () => {
+      if (!modelReady) {
+        pendingGenerate = true;
+        startLoad();
+      } else {
+        startGenerate();
+      }
+    });
+
+    reloadModelBtn.addEventListener("click", () => {
+      pendingGenerate = false;
+      startLoad();
+    });
+
+    replayBtn.addEventListener("click", () => {
+      if (!currentResult || !currentResult.doc) return;
+      stopPaintingLoop();
+      paintedCount = 0;
+      initLiveSvgCanvas();
+      const ordered = layeredStrokes(currentResult.doc.strokes);
+      enqueueStrokes(ordered, "Replaying 1-by-1");
+      onQueueDrained = () => {
+        const lbl = document.getElementById("paintLabel");
+        if (lbl) lbl.textContent = `Native drawing.js Vector Painting · ${ordered.length} strokes`;
+      };
+    });
+
+    document.querySelectorAll(".chip").forEach(btn => {
+      btn.addEventListener("click", () => { promptEl.value = btn.dataset.p; });
+    });
+
+    randBtn.addEventListener("click", () => {
+      seedEl.value = Math.floor(Math.random() * 100000);
+    });
+
+    dlSvgBtn.addEventListener("click", () => {
+      if (!currentSvg) return;
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([currentSvg], { type: "image/svg+xml" }));
+      a.download = "paintgpt.svg";
+      a.click();
+    });
+
+    dlJsonBtn.addEventListener("click", () => {
+      if (!currentResult) return;
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(currentResult.doc, null, 2)], { type: "application/json" }));
+      a.download = "paintgpt_drawing.json";
+      a.click();
+    });
+  </script>
+</body>
+</html>

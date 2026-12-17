@@ -1,9 +1,10 @@
 """
 PaintGPT — Standalone Text-to-Painting Generator & End-to-End Evaluator.
 
-Architecture (447.7M unique inference params, ~895 MB FP16):
-  - Stage 1: Painterly fine-tuned BK-SDM-Tiny UNet (323.4M) + CLIP Text Encoder (123.1M)
-             + TAESD Tiny AutoEncoder Decoder (1.2M), DPM++ 2M Karras (12 steps @ 384x384)
+Architecture (~984M unique inference params):
+  - Stage 1: DreamShaper-8 (SD 1.5) + Hyper-SD 8-step LoRA merged UNet (859.5M)
+             + CLIP Text Encoder (123.1M) + TAESD Tiny AutoEncoder Decoder (1.2M),
+             DDIM trailing scheduler (8 steps @ 512x512, CFG 1.0 single-pass)
   - Stage 2: 0-Parameter Pure-Brushstroke Differentiable Vectorizer (paintgpt/diff_vectorizer.py,
              with tile-parallel C++17 CPU acceleration) or optional fast hybrid vectorizer
              (paintgpt/plan_vectorizer.py), emitting native renderer/drawing.js (version: 1) JSON.
@@ -34,7 +35,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 import torch
-from diffusers import AutoencoderTiny, DPMSolverMultistepScheduler, StableDiffusionPipeline, UNet2DConditionModel
+from diffusers import AutoencoderTiny, DDIMScheduler, StableDiffusionPipeline, UNet2DConditionModel
+from transformers import CLIPTextModel, CLIPTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -63,19 +65,38 @@ def sync_device(device: torch.device):
         torch.mps.synchronize()
 
 
+def _from_pretrained_local_first(cls, *args, **kwargs):
+    try:
+        return cls.from_pretrained(*args, local_files_only=True, **kwargs)
+    except Exception:
+        return cls.from_pretrained(*args, **kwargs)
+
+
 def load_pipeline(unet_dir: str, base_model: str, device: torch.device, dtype: torch.dtype):
     unet = UNet2DConditionModel.from_pretrained(unet_dir, torch_dtype=dtype)
-    pipe = StableDiffusionPipeline.from_pretrained(
-        base_model, unet=unet, torch_dtype=dtype, safety_checker=None, requires_safety_checker=False
+    tokenizer = _from_pretrained_local_first(CLIPTokenizer, base_model, subfolder="tokenizer")
+    try:
+        text_encoder = _from_pretrained_local_first(CLIPTextModel, base_model, subfolder="text_encoder", variant="fp16", torch_dtype=dtype)
+    except Exception:
+        text_encoder = _from_pretrained_local_first(CLIPTextModel, base_model, subfolder="text_encoder", torch_dtype=dtype)
+    vae = _from_pretrained_local_first(AutoencoderTiny, "madebyollin/taesd", torch_dtype=dtype)
+    scheduler = _from_pretrained_local_first(DDIMScheduler, base_model, subfolder="scheduler", timestep_spacing="trailing")
+    pipe = StableDiffusionPipeline(
+        vae=vae,
+        text_encoder=text_encoder,
+        tokenizer=tokenizer,
+        unet=unet,
+        scheduler=scheduler,
+        safety_checker=None,
+        feature_extractor=None,
+        requires_safety_checker=False,
     )
-    pipe.vae = AutoencoderTiny.from_pretrained("madebyollin/taesd", torch_dtype=dtype)
-    pipe.scheduler = DPMSolverMultistepScheduler.from_config(pipe.scheduler.config, use_karras_sigmas=True)
     pipe.set_progress_bar_config(disable=True)
     pipe = pipe.to(device)
     return pipe
 
 
-def generate_one(pipe, prompt: str, device: torch.device, res=384, steps=12, cfg=7.5, strokes=900, seed=2026, vectorizer="diff"):
+def generate_one(pipe, prompt: str, device: torch.device, res=512, steps=8, cfg=1.0, strokes=900, seed=2026, vectorizer="diff"):
     sync_device(device)
     t0 = time.perf_counter()
     # MPS generator works cleanly on CPU seed or device
@@ -142,11 +163,11 @@ def render_docs_native(docs, svg2drawing_js, tmp_dir, size=256):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--unet-dir", default=str(REPO_ROOT / "models" / "paintgpt-unet"), help="Path to merged PaintGPT UNet directory")
-    ap.add_argument("--base-model", default="nota-ai/bk-sdm-tiny")
+    ap.add_argument("--base-model", default="Lykon/dreamshaper-8")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
-    ap.add_argument("--res", type=int, default=384)
-    ap.add_argument("--steps", type=int, default=12)
-    ap.add_argument("--cfg", type=float, default=7.5)
+    ap.add_argument("--res", type=int, default=512)
+    ap.add_argument("--steps", type=int, default=8)
+    ap.add_argument("--cfg", type=float, default=1.0)
     ap.add_argument("--strokes", type=int, default=900)
     ap.add_argument("--vectorizer", default="diff", choices=["diff", "hybrid"], help="Stage-2 vectorizer: pure-brushstroke differentiable (diff) or fast hybrid (hybrid)")
     ap.add_argument("--skip-cpu-bench", action="store_true", help="Skip CPU timing pass")
@@ -248,7 +269,7 @@ def main():
         _, _, cpu_tm = generate_one(pipe_cpu, mp["pairs"][0]["a"]["prompt"], torch.device("cpu"), res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, vectorizer=args.vectorizer)
 
     report = {
-        "architecture": f"PaintGPT (BK-SDM-Tiny LoRA-r64 merged @ 384 + TAESD + {args.vectorizer} native vectorizer)",
+        "architecture": f"PaintGPT (DreamShaper-8 + Hyper-SD 8-step merged @ {args.res} + TAESD + {args.vectorizer} native vectorizer)",
         "params_M": params,
         "res": args.res,
         "steps": args.steps,

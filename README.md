@@ -1,12 +1,14 @@
 # PaintGPT
 
-**PaintGPT** is a fast, compact (~448M parameter) text-to-vector-painting system that generates layered, pure-brushstroke paintings natively in the `drawing.js` (`version: 1`) SVG/JSON format — running smoothly on local CPU, Apple Silicon (MPS), or CUDA GPUs.
+> **[Try the Live In-Browser Demo →](https://niklasmelton.github.io/paintgpt/)** (100% client-side Pure Brushstrokes via WebGPU + JS, hosted from [`docs/`](docs/))
+
+**PaintGPT** is a fast, compact (~984M parameter) text-to-vector-painting system that generates layered, pure-brushstroke paintings natively in the `drawing.js` (`version: 1`) SVG/JSON format — running smoothly in the browser (WebGPU), or locally on CPU, Apple Silicon (MPS), or CUDA GPUs.
 
 ## Architecture
 
 PaintGPT uses a two-stage pipeline:
 
-1. **Stage 1 — Visual Planner (`~447.7M` params):** A painterly, spatially grounded LoRA-merged [`nota-ai/bk-sdm-tiny`](https://huggingface.co/nota-ai/bk-sdm-tiny) UNet (`323.4M`) + CLIP text encoder (`123.1M`) + [`madebyollin/taesd`](https://huggingface.co/madebyollin/taesd) tiny decoder (`1.2M`), sampled with DPM++ 2M Karras (`12` steps at `384×384`).
+1. **Stage 1 — Visual Planner (`~983.8M` params):** [`Lykon/dreamshaper-8`](https://huggingface.co/Lykon/dreamshaper-8) (SD 1.5) UNet merged with [`ByteDance/Hyper-SD`](https://huggingface.co/ByteDance/Hyper-SD) 8-step LoRA (`859.5M`) + CLIP text encoder (`123.1M`) + [`madebyollin/taesd`](https://huggingface.co/madebyollin/taesd) tiny decoder (`1.2M`), sampled with `DDIM` trailing (`8` steps at `512×512`, `CFG 1.0` single-pass).
 2. **Stage 2 — Pure-Brushstroke Differentiable Vectorizer (`0` neural params):** A 4-stage coarse-to-fine differentiable Catmull-Rom brushstroke optimizer (`paintgpt/diff_vectorizer.py`) with a tile-parallel C++17 CPU rasterizer (`paintgpt/_diff_raster_cpu.cpp`, compiled lazily on first run). It paints ~900 layered strokes across 3 depth layers (horizon washes → mid glazes → fine feathered brushwork → micro focal liners) using focal-weighted L1 + multi-scale Sobel edge loss. An optional deterministic hybrid vectorizer (`paintgpt/plan_vectorizer.py`) is also included.
 3. **Native Vector Output (`renderer/drawing.js`):** Zero-dependency `drawing.js` (`version: 1`) JSON/SVG renderer with live 1-by-1 brushstroke playback and SVG/JSON export.
 
@@ -39,7 +41,7 @@ Place the merged Stage-1 UNet weights directory at:
 models/paintgpt-unet/
 ```
 
-Base text encoder, scheduler, and TAESD decoder weights (`nota-ai/bk-sdm-tiny` and `madebyollin/taesd`) are downloaded automatically from Hugging Face Hub on first run. You can also point to a custom weights path with `--unet-dir /path/to/paintgpt-unet`.
+Base text encoder, scheduler, and TAESD decoder weights (`Lykon/dreamshaper-8` and `madebyollin/taesd`) are downloaded automatically from Hugging Face Hub on first run. You can also point to a custom weights path with `--unet-dir /path/to/paintgpt-unet`.
 
 ## Local CPU Web Studio
 
@@ -50,6 +52,21 @@ python3 paintgpt/web_app.py --port 7860 --cpu-threads 8
 ```
 
 Then open [http://127.0.0.1:7860](http://127.0.0.1:7860) in your browser.
+
+## In-Browser Demo (`docs/` for GitHub Pages)
+
+The [`docs/`](docs/) directory contains a zero-backend static web demo that runs both Stage 1 (quantized ONNX via ONNX Runtime Web / WebGPU) and Stage 2 (pure-brushstroke differentiable vectorizer in pure JS) entirely in the visitor's browser:
+
+1. Export the FP16 Stage-1 ONNX weights (~1.97 GB total):
+   ```bash
+   python3 paintgpt/export_onnx.py --unet-dir models/paintgpt-unet --base-model Lykon/dreamshaper-8 --out-dir models/paintgpt-onnx --precision fp16
+   ```
+2. Test locally from the repository root:
+   ```bash
+   python3 -m http.server 8000
+   ```
+   Then open [http://127.0.0.1:8000/docs/](http://127.0.0.1:8000/docs/) (automatically loads `../models/paintgpt-onnx/`).
+3. For GitHub Pages: enable Pages from the `main` branch `/docs` folder, and upload the 4 model files in `models/paintgpt-onnx/` (`text_encoder.onnx`, `taesd_decoder.onnx`, `unet.onnx`, and `unet.onnx_data`) to a public Hugging Face Hub repo (default expected URL: `https://huggingface.co/NiklasMelton/paintgpt-onnx/resolve/main`, or override via `?models=<url>`).
 
 ## CLI Usage
 
@@ -65,7 +82,7 @@ python3 paintgpt/generate.py \
 Useful flags:
 - `--device {auto,cuda,mps,cpu}` — Device selection (default: `auto`)
 - `--vectorizer {diff,hybrid}` — Stage-2 vectorizer (default: `diff`, pure-brushstroke differentiable)
-- `--steps 12 --cfg 7.5 --seed 2026` — Sampling controls
+- `--steps 8 --cfg 1.0 --res 512 --seed 2026` — Sampling controls
 - `--unet-dir models/paintgpt-unet` — Path to merged Stage-1 UNet directory
 
 Run the 24-prompt minimal-pair evaluation suite (requires Node.js for `renderer/svg2drawing.mjs`):

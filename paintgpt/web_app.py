@@ -24,7 +24,8 @@ import time
 import numpy as np
 from PIL import Image
 import torch
-from diffusers import AutoencoderTiny, DPMSolverMultistepScheduler, StableDiffusionPipeline, UNet2DConditionModel
+from diffusers import AutoencoderTiny, DDIMScheduler, StableDiffusionPipeline, UNet2DConditionModel
+from transformers import CLIPTextModel, CLIPTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -32,8 +33,15 @@ from paintgpt.diff_vectorizer import DiffVectorizerConfig, vectorize_image_diff 
 from paintgpt.plan_vectorizer import VectorizerConfig, vectorize_image  # noqa: E402
 
 
+def _from_pretrained_local_first(cls, *args, **kwargs):
+    try:
+        return cls.from_pretrained(*args, local_files_only=True, **kwargs)
+    except Exception:
+        return cls.from_pretrained(*args, **kwargs)
+
+
 class PaintGPTEngine:
-    def __init__(self, unet_dir: str, base_model: str = "nota-ai/bk-sdm-tiny", cpu_threads: int = 8):
+    def __init__(self, unet_dir: str, base_model: str = "Lykon/dreamshaper-8", cpu_threads: int = 8):
         self.unet_dir = unet_dir
         self.base_model = base_model
         self.cpu_threads = cpu_threads
@@ -50,15 +58,23 @@ class PaintGPTEngine:
             torch.set_num_threads(self.cpu_threads)
             print(f"[PaintGPT CPU] Loading merged UNet from {self.unet_dir} (threads={self.cpu_threads})...", flush=True)
             unet = UNet2DConditionModel.from_pretrained(self.unet_dir, torch_dtype=torch.float32)
-            pipe = StableDiffusionPipeline.from_pretrained(
-                self.base_model,
+            tokenizer = _from_pretrained_local_first(CLIPTokenizer, self.base_model, subfolder="tokenizer")
+            try:
+                text_encoder = _from_pretrained_local_first(CLIPTextModel, self.base_model, subfolder="text_encoder", variant="fp16", torch_dtype=torch.float32)
+            except Exception:
+                text_encoder = _from_pretrained_local_first(CLIPTextModel, self.base_model, subfolder="text_encoder", torch_dtype=torch.float32)
+            vae = _from_pretrained_local_first(AutoencoderTiny, "madebyollin/taesd", torch_dtype=torch.float32)
+            scheduler = _from_pretrained_local_first(DDIMScheduler, self.base_model, subfolder="scheduler", timestep_spacing="trailing")
+            pipe = StableDiffusionPipeline(
+                vae=vae,
+                text_encoder=text_encoder,
+                tokenizer=tokenizer,
                 unet=unet,
-                torch_dtype=torch.float32,
+                scheduler=scheduler,
                 safety_checker=None,
+                feature_extractor=None,
                 requires_safety_checker=False,
             )
-            pipe.vae = AutoencoderTiny.from_pretrained("madebyollin/taesd", torch_dtype=torch.float32)
-            pipe.scheduler = DPMSolverMultistepScheduler.from_config(pipe.scheduler.config, use_karras_sigmas=True)
             pipe.set_progress_bar_config(disable=True)
             pipe = pipe.to(self.device)
             self.pipe = pipe
@@ -74,7 +90,7 @@ class PaintGPTEngine:
         pil_im.save(buf, format="PNG")
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
-    def generate(self, prompt: str, mode: str = "pure_cpu", steps: int = 12, cfg: float = 7.5, seed: int = 2026, emit=None):
+    def generate(self, prompt: str, mode: str = "pure_cpu", steps: int = 8, cfg: float = 1.0, seed: int = 2026, emit=None):
         if not self.ready or self.pipe is None:
             raise RuntimeError(self.load_error or "Model is still loading on CPU, please wait a few seconds.")
         with self._lock:
@@ -85,8 +101,8 @@ class PaintGPTEngine:
                 if emit is not None:
                     cur_s = step_idx + 1
                     payload = {"phase": f"Stage 1: Planning scene ({cur_s}/{int(steps)})", "step": cur_s, "total_steps": int(steps)}
-                    # Decode lightweight TAESD preview every 3 steps (~25ms on CPU)
-                    if cur_s % 3 == 0 or cur_s == int(steps):
+                    # Decode lightweight TAESD preview every 2 steps (~30ms on CPU)
+                    if cur_s % 2 == 0 or cur_s == int(steps):
                         lat = callback_kwargs.get("latents")
                         if lat is not None:
                             with torch.inference_mode():
@@ -101,8 +117,8 @@ class PaintGPTEngine:
                     prompt=prompt,
                     num_inference_steps=int(steps),
                     guidance_scale=float(cfg),
-                    height=384,
-                    width=384,
+                    height=512,
+                    width=512,
                     generator=gen,
                     callback_on_step_end=on_step_end if emit is not None else None,
                     callback_on_step_end_tensor_inputs=["latents"],
@@ -204,8 +220,8 @@ def make_handler(engine: PaintGPTEngine, web_dir: Path, renderer_dir: Path):
                     self._send_json(400, {"error": "Please enter a prompt."})
                     return
                 mode = str(body.get("mode", "pure_cpu"))
-                steps = max(4, min(30, int(body.get("steps", 12))))
-                cfg = max(1.0, min(15.0, float(body.get("cfg", 7.5))))
+                steps = max(4, min(30, int(body.get("steps", 8))))
+                cfg = max(1.0, min(15.0, float(body.get("cfg", 1.0))))
                 seed = int(body.get("seed", 2026))
 
                 if path == "/api/generate":
@@ -242,7 +258,7 @@ def make_handler(engine: PaintGPTEngine, web_dir: Path, renderer_dir: Path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--unet-dir", default=str(REPO_ROOT / "models" / "paintgpt-unet"))
-    ap.add_argument("--base-model", default="nota-ai/bk-sdm-tiny")
+    ap.add_argument("--base-model", default="Lykon/dreamshaper-8")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--cpu-threads", type=int, default=min(8, os.cpu_count() or 4))
