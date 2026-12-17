@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PaintGPT v2 — Local CPU Studio</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #171a23;
+      --panel-2: #1e2230;
+      --border: #2a3042;
+      --text: #eef1f7;
+      --muted: #98a2b8;
+      --accent: #6c8cff;
+      --accent-hover: #839eff;
+      --ok: #3ddc97;
+      --warn: #f6c177;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 28px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 700;
+      font-size: 18px;
+      letter-spacing: -0.01em;
+    }
+    .badge {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--warn);
+    }
+    .dot.ready { background: var(--ok); }
+    main {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 24px;
+    }
+    @media (max-width: 900px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    textarea {
+      width: 100%;
+      min-height: 92px;
+      resize: vertical;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      font-size: 14px;
+      line-height: 1.45;
+      font-family: inherit;
+    }
+    textarea:focus, select:focus, input:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 10px 0 16px;
+    }
+    .chip {
+      background: var(--panel-2);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .chip:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .row-3 {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    select, input[type="number"] {
+      width: 100%;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+    .btn-primary {
+      width: 100%;
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 10px;
+      padding: 12px 16px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-sec {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-sec:hover:not(:disabled) { border-color: var(--accent); }
+    .btn-sec:disabled { opacity: 0.4; cursor: not-allowed; }
+    .canvas-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .tabs {
+      display: inline-flex;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 3px;
+    }
+    .tab {
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab.active {
+      background: var(--accent);
+      color: #fff;
+    }
+    .stage-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+    .stage-grid.single { grid-template-columns: 1fr; max-width: 560px; margin: 0 auto; }
+    .art-box {
+      background: #12141c;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      aspect-ratio: 1 / 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      position: relative;
+    }
+    .art-box svg, .art-box img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: contain;
+    }
+    .art-label {
+      position: absolute;
+      top: 8px;
+      left: 8px;
+      background: rgba(15, 17, 23, 0.8);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 6px;
+    }
+    .placeholder {
+      color: var(--muted);
+      font-size: 14px;
+      text-align: center;
+      padding: 24px;
+    }
+    .metrics {
+      margin-top: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .metric-pill {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+    }
+    .metric-pill b { color: var(--text); }
+    .status-line {
+      margin-top: 12px;
+      font-size: 13px;
+      color: var(--muted);
+      min-height: 20px;
+    }
+    .status-line.err { color: #ff7b7b; }
+    .history {
+      margin-top: 20px;
+      border-top: 1px solid var(--border);
+      padding-top: 14px;
+    }
+    .history-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .hist-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      aspect-ratio: 1 / 1;
+      cursor: pointer;
+      background: #12141c;
+    }
+    .hist-item:hover { border-color: var(--accent); }
+    .hist-item svg { width: 100%; height: 100%; display: block; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>PaintGPT v2</span>
+      <span class="badge">Native drawing.js v1</span>
+    </div>
+    <div class="badge" id="statusBadge">
+      <span class="dot" id="statusDot"></span>
+      <span id="statusText">Loading CPU model...</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <label for="prompt">Painting Prompt</label>
+      <textarea id="prompt" placeholder="Describe a painting scene...">A gleaming copper teapot beside two fresh lemons on a linen cloth</textarea>
+
+      <div class="chips" id="chips">
+        <button class="chip" data-p="A gleaming copper teapot beside two fresh lemons on a linen cloth">Copper Teapot</button>
+        <button class="chip" data-p="A small red-breasted robin perched on a snowy branch against a pastel winter sky">Snowy Robin</button>
+        <button class="chip" data-p="A snowy white owl perched in a quiet snowy birch forest">Snowy Owl</button>
+        <button class="chip" data-p="A red fox sitting in a quiet snowy birch forest">Red Fox</button>
+        <button class="chip" data-p="A stone cottage with a bright blue roof beside a garden path">Blue Cottage</button>
+        <button class="chip" data-p="A glass pitcher holding purple tulips on a dark wooden table">Purple Tulips</button>
+        <button class="chip" data-p="An arched stone bridge over a misty river with a glowing warm lantern">Lantern Bridge</button>
+        <button class="chip" data-p="Wooden fishing boats moored in a dark starry night harbor">Night Harbor</button>
+      </div>
+
+      <label for="mode">Stage-2 Vectorizer Mode (CPU)</label>
+      <div style="margin-bottom: 14px;">
+        <select id="mode">
+          <option value="sharp" selected>Sharp CPU (Det-900 @ 384px, ~14–19s)</option>
+          <option value="fast">Fast CPU (Det-512 @ 256px, ~10–14s)</option>
+          <option value="pure_cpu">Pure Brushstrokes (Differentiable CPU, slower)</option>
+        </select>
+      </div>
+
+      <div class="row-3">
+        <div>
+          <label for="steps">Steps</label>
+          <input id="steps" type="number" min="6" max="25" value="12" />
+        </div>
+        <div>
+          <label for="cfg">CFG</label>
+          <input id="cfg" type="number" min="1" max="14" step="0.5" value="7.5" />
+        </div>
+        <div>
+          <label for="seed">Seed</label>
+          <input id="seed" type="number" min="0" max="999999" value="2026" />
+        </div>
+      </div>
+
+      <div style="display:flex; gap:8px; margin-bottom:12px;">
+        <button class="btn-primary" id="genBtn" disabled>Generate Painting (CPU)</button>
+        <button class="btn-sec" id="randBtn" title="Randomize seed">🎲</button>
+      </div>
+      <div class="status-line" id="statusLine">Waiting for CPU model to finish loading...</div>
+
+      <div class="history" id="historyWrap" style="display:none;">
+        <label>Recent Paintings</label>
+        <div class="history-grid" id="historyGrid"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="canvas-header">
+        <div class="tabs">
+          <button class="tab active" data-view="both">Side-by-Side</button>
+          <button class="tab" data-view="paint">Vector Painting Only</button>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button class="btn-sec" id="dlSvgBtn" disabled>Download SVG</button>
+          <button class="btn-sec" id="dlJsonBtn" disabled>Download JSON</button>
+        </div>
+      </div>
+
+      <div class="stage-grid" id="stageGrid">
+        <div class="art-box" id="paintBox">
+          <span class="art-label">Native drawing.js Vector Painting</span>
+          <div class="placeholder">Enter a prompt and click Generate to paint on CPU.</div>
+        </div>
+        <div class="art-box" id="planBox">
+          <span class="art-label">Stage-1 Visual Plan</span>
+          <div class="placeholder">Stage-1 384×384 painting plan will appear here.</div>
+        </div>
+      </div>
+
+      <div class="metrics" id="metrics"></div>
+    </section>
+  </main>
+
+  <script type="module">
+    import { drawingSvg } from "/renderer/drawing.js";
+
+    const promptEl = document.getElementById("prompt");
+    const modeEl = document.getElementById("mode");
+    const stepsEl = document.getElementById("steps");
+    const cfgEl = document.getElementById("cfg");
+    const seedEl = document.getElementById("seed");
+    const genBtn = document.getElementById("genBtn");
+    const randBtn = document.getElementById("randBtn");
+    const statusLine = document.getElementById("statusLine");
+    const statusDot = document.getElementById("statusDot");
+    const statusText = document.getElementById("statusText");
+    const paintBox = document.getElementById("paintBox");
+    const planBox = document.getElementById("planBox");
+    const stageGrid = document.getElementById("stageGrid");
+    const metricsEl = document.getElementById("metrics");
+    const dlSvgBtn = document.getElementById("dlSvgBtn");
+    const dlJsonBtn = document.getElementById("dlJsonBtn");
+    const historyWrap = document.getElementById("historyWrap");
+    const historyGrid = document.getElementById("historyGrid");
+
+    let currentResult = null;
+    let currentSvg = "";
+    const history = [];
+
+    document.querySelectorAll(".chip").forEach(btn => {
+      btn.addEventListener("click", () => {
+        promptEl.value = btn.dataset.p;
+      });
+    });
+
+    randBtn.addEventListener("click", () => {
+      seedEl.value = Math.floor(Math.random() * 100000);
+    });
+
+    document.querySelectorAll(".tab").forEach(tab => {
+      tab.addEventListener("click", () => {
+        document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+        tab.classList.add("active");
+        if (tab.dataset.view === "paint") {
+          stageGrid.classList.add("single");
+          planBox.style.display = "none";
+        } else {
+          stageGrid.classList.remove("single");
+          planBox.style.display = "flex";
+        }
+      });
+    });
+
+    function showResult(res) {
+      currentResult = res;
+      currentSvg = drawingSvg(res.doc);
+      paintBox.innerHTML = `<span class="art-label">Native drawing.js Vector Painting</span>${currentSvg}`;
+      planBox.innerHTML = `<span class="art-label">Stage-1 Visual Plan</span><img src="data:image/png;base64,${res.plan_png_b64}" alt="Stage-1 Plan" />`;
+      metricsEl.innerHTML = `
+        <span class="metric-pill">Device: <b>${res.stats.device}</b></span>
+        <span class="metric-pill">Stage 1: <b>${res.timings.stage1_s}s</b></span>
+        <span class="metric-pill">Stage 2: <b>${res.timings.stage2_s}s</b></span>
+        <span class="metric-pill">Total: <b>${res.timings.total_s}s</b></span>
+        <span class="metric-pill">Strokes: <b>${res.stats.n_strokes}</b></span>
+        <span class="metric-pill">JSON: <b>${res.stats.json_kb} KB</b></span>
+      `;
+      dlSvgBtn.disabled = false;
+      dlJsonBtn.disabled = false;
+    }
+
+    function addToHistory(prompt, res) {
+      history.unshift({ prompt, res });
+      if (history.length > 8) history.pop();
+      historyWrap.style.display = "block";
+      historyGrid.innerHTML = "";
+      history.forEach(item => {
+        const div = document.createElement("div");
+        div.className = "hist-item";
+        div.title = item.prompt;
+        div.innerHTML = drawingSvg(item.res.doc);
+        div.addEventListener("click", () => {
+          promptEl.value = item.prompt;
+          showResult(item.res);
+        });
+        historyGrid.appendChild(div);
+      });
+    }
+
+    dlSvgBtn.addEventListener("click", () => {
+      if (!currentSvg) return;
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([currentSvg], { type: "image/svg+xml" }));
+      a.download = "paintgpt_v2.svg";
+      a.click();
+    });
+
+    dlJsonBtn.addEventListener("click", () => {
+      if (!currentResult) return;
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(currentResult.doc, null, 2)], { type: "application/json" }));
+      a.download = "paintgpt_v2_drawing.json";
+      a.click();
+    });
+
+    async function pollStatus() {
+      try {
+        const r = await fetch("/api/status");
+        const j = await r.json();
+        if (j.ready) {
+          statusDot.classList.add("ready");
+          statusText.textContent = `Ready · ${j.device}`;
+          genBtn.disabled = false;
+          statusLine.textContent = `Model loaded on ${j.device} in ${j.load_time_s}s. Ready to paint!`;
+          return;
+        }
+        if (j.error) {
+          statusText.textContent = "Load Error";
+          statusLine.textContent = j.error;
+          statusLine.classList.add("err");
+          return;
+        }
+      } catch (e) {}
+      setTimeout(pollStatus, 1000);
+    }
+    pollStatus();
+
+    genBtn.addEventListener("click", async () => {
+      const prompt = promptEl.value.trim();
+      if (!prompt) return;
+      genBtn.disabled = true;
+      statusLine.classList.remove("err");
+      const tStart = performance.now();
+      const timer = setInterval(() => {
+        const elapsed = ((performance.now() - tStart) / 1000).toFixed(1);
+        statusLine.textContent = `Painting on CPU... (${elapsed}s elapsed)`;
+      }, 200);
+      try {
+        const r = await fetch("/api/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt,
+            mode: modeEl.value,
+            steps: Number(stepsEl.value),
+            cfg: Number(cfgEl.value),
+            seed: Number(seedEl.value),
+          }),
+        });
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.error || "Generation failed");
+        showResult(j);
+        addToHistory(prompt, j);
+        statusLine.textContent = `Done in ${j.timings.total_s}s (${j.stats.n_strokes} native strokes).`;
+      } catch (e) {
+        statusLine.textContent = `Error: ${e.message}`;
+        statusLine.classList.add("err");
+      } finally {
+        clearInterval(timer);
+        genBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

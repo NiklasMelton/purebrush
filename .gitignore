@@ -6,3 +6,5 @@ __pycache__/
 *.pt
 *.parquet
 .DS_Store
+.venv/
+models/
