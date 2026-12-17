@@ -649,14 +649,9 @@ def fit_layer2_painterly_strokes(
                 strokes.append(stroke)
                 placed += 1
                 if on_strokes is not None:
-                    emit_buf.append(stroke)
-                    if len(emit_buf) >= 5:
-                        on_strokes(emit_buf, phase_names[p_idx])
-                        emit_buf = []
+                    on_strokes([stroke], phase_names[p_idx])
             else:
                 cur_np[by0:by1, bx0:bx1] = old_patch
-        if on_strokes is not None and emit_buf:
-            on_strokes(emit_buf, phase_names[p_idx])
 
     return strokes
 
@@ -697,8 +692,8 @@ def vectorize_image(
     for f in l0_base:
         all_strokes.append(f)
         rasterize_stroke_inplace(cur_np, f)
-    if on_strokes is not None and l0_base:
-        on_strokes(l0_base, "Layer 0: Horizon & sky base")
+        if on_strokes is not None:
+            on_strokes([f], "Layer 0: Horizon & sky base")
 
     if cfg.l0_washes > 0:
         l0_w = fit_residual_round(
@@ -710,8 +705,8 @@ def vectorize_image(
             f["softness"] = 0.10
             all_strokes.append(f)
             rasterize_stroke_inplace(cur_np, f)
-        if on_strokes is not None and l0_w:
-            on_strokes(l0_w, "Layer 0: Atmospheric washes")
+            if on_strokes is not None:
+                on_strokes([f], "Layer 0: Atmospheric washes")
 
     rem_budget = max(16, cfg.target_strokes - len(all_strokes))
     l1_coarse_budget = max(8, int(round(rem_budget * cfg.l1_coarse_ratio)))
@@ -722,7 +717,6 @@ def vectorize_image(
         target_np, depth_np, focal_w, max_regions=l1_coarse_budget, seed=cfg.seed
     )
     n_l1a = 0
-    l1a_buf = []
     for _, _, _, m in ordered_regions:
         if deadline is not None and time.perf_counter() >= deadline:
             break
@@ -743,14 +737,9 @@ def vectorize_image(
             all_strokes.append(f)
             n_l1a += 1
             if on_strokes is not None:
-                l1a_buf.append(f)
-                if len(l1a_buf) >= 3:
-                    on_strokes(l1a_buf, "Layer 1A: Main shapes & silhouettes")
-                    l1a_buf = []
+                on_strokes([f], "Layer 1A: Main shapes & silhouettes")
         else:
             cur_np[y0:y1, x0:x1] = old_patch
-    if on_strokes is not None and l1a_buf:
-        on_strokes(l1a_buf, "Layer 1A: Main shapes & silhouettes")
 
     # 3. Layer 1B-D: 4-round crisp focal residual polygons down to micro features (eyes, glints)
     n_l1r = 0
@@ -777,8 +766,8 @@ def vectorize_image(
             all_strokes.append(f)
             rasterize_stroke_inplace(cur_np, f)
             n_l1r += 1
-        if on_strokes is not None and fills:
-            on_strokes(fills, f"Layer 1B: Focal detail pass {r_idx + 1}/{len(round_specs)}")
+            if on_strokes is not None:
+                on_strokes([f], f"Layer 1B: Focal detail pass {r_idx + 1}/{len(round_specs)}")
 
     # 4. Layer 2A/B/C: Painterly brushwork + ultra-fine hairline focal liner
     l2_total = max(0, cfg.target_strokes - len(all_strokes))

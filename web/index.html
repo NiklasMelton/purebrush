@@ -402,7 +402,10 @@
 
     let currentResult = null;
     let currentSvg = "";
-    let replayTimer = null;
+    let strokeQueue = [];
+    let paintedCount = 0;
+    let rafId = null;
+    let onQueueDrained = null;
     const history = [];
 
     function initLiveSvgCanvas() {
@@ -417,44 +420,67 @@
       `;
     }
 
-    function appendStrokesLive(strokes, totalSoFar, phaseLabel = "") {
-      for (const s of strokes) {
-        const layerIdx = Math.max(0, Math.min(2, s.layer ?? 0));
-        const g = document.getElementById(`layer-${layerIdx}`);
-        if (g) {
-          g.insertAdjacentHTML("beforeend", strokeSvg(s));
-        }
+    function stopPaintingLoop() {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
       }
+      strokeQueue = [];
+      onQueueDrained = null;
+    }
+
+    function paintOneStroke(stroke, phaseLabel = "") {
+      const layerIdx = Math.max(0, Math.min(2, stroke.layer ?? 0));
+      const g = document.getElementById(`layer-${layerIdx}`);
+      if (g) {
+        g.insertAdjacentHTML("beforeend", strokeSvg(stroke));
+      }
+      paintedCount += 1;
       const lbl = document.getElementById("paintLabel");
       if (lbl) {
         lbl.textContent = phaseLabel
-          ? `${phaseLabel} · ${totalSoFar} strokes`
-          : `Native drawing.js Vector Painting · ${totalSoFar} strokes`;
+          ? `${phaseLabel} · ${paintedCount} strokes`
+          : `Native drawing.js Vector Painting · ${paintedCount} strokes`;
       }
     }
 
-    function stopReplay() {
-      if (replayTimer) {
-        clearInterval(replayTimer);
-        replayTimer = null;
+    function startPaintingLoop() {
+      if (rafId !== null) return;
+      const tick = () => {
+        if (strokeQueue.length > 0) {
+          const item = strokeQueue.shift();
+          paintOneStroke(item.stroke, item.phase);
+          rafId = requestAnimationFrame(tick);
+        } else {
+          rafId = null;
+          if (onQueueDrained) {
+            const cb = onQueueDrained;
+            onQueueDrained = null;
+            cb();
+          }
+        }
+      };
+      rafId = requestAnimationFrame(tick);
+    }
+
+    function enqueueStrokes(strokes, phaseLabel = "") {
+      for (const s of strokes) {
+        strokeQueue.push({ stroke: s, phase: phaseLabel });
       }
+      startPaintingLoop();
     }
 
     replayBtn.addEventListener("click", () => {
       if (!currentResult || !currentResult.doc) return;
-      stopReplay();
+      stopPaintingLoop();
+      paintedCount = 0;
       initLiveSvgCanvas();
       const ordered = layeredStrokes(currentResult.doc.strokes);
-      let idx = 0;
-      const batch = Math.max(1, Math.ceil(ordered.length / 90));
-      replayTimer = setInterval(() => {
-        const slice = ordered.slice(idx, idx + batch);
-        idx += slice.length;
-        appendStrokesLive(slice, idx, idx < ordered.length ? "Replaying strokes" : "Native drawing.js Vector Painting");
-        if (idx >= ordered.length) {
-          stopReplay();
-        }
-      }, 28);
+      enqueueStrokes(ordered, "Replaying 1-by-1");
+      onQueueDrained = () => {
+        const lbl = document.getElementById("paintLabel");
+        if (lbl) lbl.textContent = `Native drawing.js Vector Painting · ${ordered.length} strokes`;
+      };
     });
 
     document.querySelectorAll(".chip").forEach(btn => {
@@ -558,7 +584,8 @@
     genBtn.addEventListener("click", async () => {
       const prompt = promptEl.value.trim();
       if (!prompt) return;
-      stopReplay();
+      stopPaintingLoop();
+      paintedCount = 0;
       genBtn.disabled = true;
       replayBtn.disabled = true;
       dlSvgBtn.disabled = true;
@@ -620,13 +647,13 @@
                 planBox.innerHTML = `<span class="art-label">Stage-1 Plan · Step ${payload.step}/${payload.total_steps}</span><img src="data:image/png;base64,${payload.preview_b64}" alt="Stage-1 Preview" />`;
               }
             } else if (evName === "plan") {
-              curPhase = "Stage 2: Painting brushstrokes live...";
+              curPhase = "Stage 2: Painting brushstrokes 1-by-1...";
               planBox.innerHTML = `<span class="art-label">Stage-1 Visual Plan (${payload.stage1_s}s)</span><img src="data:image/png;base64,${payload.plan_png_b64}" alt="Stage-1 Plan" />`;
             } else if (evName === "strokes") {
               const batch = payload.strokes || [];
               liveCount += batch.length;
               if (payload.phase) curPhase = `${payload.phase} (${liveCount} strokes)`;
-              appendStrokesLive(batch, liveCount, payload.phase || "");
+              enqueueStrokes(batch, payload.phase || "");
             } else if (evName === "done") {
               finalRes = payload;
               break;
@@ -639,11 +666,17 @@
         try { await reader.cancel(); } catch (_) {}
 
         if (finalRes) {
+          // Wait smoothly for the 1-by-1 brushstroke queue to finish painting the last strokes
+          if (strokeQueue.length > 0 || rafId !== null) {
+            curPhase = "Finishing final brushstrokes...";
+            await new Promise(resolve => { onQueueDrained = resolve; });
+          }
           showResult(finalRes);
           addToHistory(prompt, finalRes);
           statusLine.textContent = `Done in ${finalRes.timings.total_s}s (${finalRes.stats.n_strokes} native strokes).`;
         }
       } catch (e) {
+        stopPaintingLoop();
         statusLine.textContent = `Error: ${e.message}`;
         statusLine.classList.add("err");
       } finally {
