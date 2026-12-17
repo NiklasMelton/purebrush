@@ -38,6 +38,7 @@ import torch
 from diffusers import AutoencoderTiny, DPMSolverMultistepScheduler, StableDiffusionPipeline, UNet2DConditionModel
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from paintgpt.diff_vectorizer import DiffVectorizerConfig, vectorize_image_diff  # noqa: E402
 from paintgpt.plan_vectorizer import VectorizerConfig, vectorize_image  # noqa: E402
 
 
@@ -74,26 +75,29 @@ def load_v2_pipeline(unet_dir: str, base_model: str, device: torch.device, dtype
     return pipe
 
 
-@torch.inference_mode()
-def generate_one(pipe, prompt: str, device: torch.device, res=384, steps=12, cfg=7.5, strokes=900, seed=2026):
+def generate_one(pipe, prompt: str, device: torch.device, res=384, steps=12, cfg=7.5, strokes=900, seed=2026, use_diff_vec=False):
     sync_device(device)
     t0 = time.perf_counter()
     # MPS generator works cleanly on CPU seed or device
     gen_dev = "cpu" if device.type == "mps" else device
     gen = torch.Generator(device=gen_dev).manual_seed(seed)
-    plan_hi = pipe(
-        prompt=prompt,
-        num_inference_steps=steps,
-        guidance_scale=cfg,
-        height=res,
-        width=res,
-        generator=gen,
-    ).images[0]
+    with torch.inference_mode():
+        plan_hi = pipe(
+            prompt=prompt,
+            num_inference_steps=steps,
+            guidance_scale=cfg,
+            height=res,
+            width=res,
+            generator=gen,
+        ).images[0]
     sync_device(device)
     t1 = time.perf_counter()
 
-    # Vectorize directly at native plan resolution (384x384) to preserve fine eyes, beaks, and highlights
-    doc, v_stats = vectorize_image(np.asarray(plan_hi, dtype=np.float32) / 255.0, VectorizerConfig(target_strokes=strokes))
+    if use_diff_vec:
+        doc, v_stats = vectorize_image_diff(np.asarray(plan_hi, dtype=np.float32) / 255.0, device=device, cfg=DiffVectorizerConfig())
+    else:
+        doc, v_stats = vectorize_image(np.asarray(plan_hi, dtype=np.float32) / 255.0, VectorizerConfig(target_strokes=strokes))
+    sync_device(device)
     t2 = time.perf_counter()
 
     timings = {
@@ -144,6 +148,8 @@ def main():
     ap.add_argument("--steps", type=int, default=12)
     ap.add_argument("--cfg", type=float, default=7.5)
     ap.add_argument("--strokes", type=int, default=900)
+    ap.add_argument("--diff-vec", action="store_true", help="Use differentiable PyTorch brushstroke optimizer for Stage 2")
+    ap.add_argument("--skip-cpu-bench", action="store_true", help="Skip CPU timing pass")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--prompt", default="", help="Single prompt mode")
     ap.add_argument("--out-json", default="")
@@ -161,7 +167,7 @@ def main():
 
     if args.prompt:
         pipe = load_v2_pipeline(args.unet_dir, args.base_model, dev, dtype)
-        plan, doc, tm = generate_one(pipe, args.prompt, dev, res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed)
+        plan, doc, tm = generate_one(pipe, args.prompt, dev, res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, use_diff_vec=args.diff_vec)
         if args.out_json:
             Path(args.out_json).write_text(json.dumps(doc))
         if args.out_plan:
@@ -187,14 +193,14 @@ def main():
     params["fp16_mb_approx"] = round(params["total_unique_inference_M"] * 2.0, 1)
 
     # Warmup
-    _, _, _ = generate_one(pipe, "A sailboat on a blue lake.", dev, res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed)
+    _, _, _ = generate_one(pipe, "A sailboat on a blue lake.", dev, res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, use_diff_vec=args.diff_vec)
 
     plans, docs, slugs, gpu_tms = [], [], [], []
     for pair in mp["pairs"]:
         for side in ("a", "b"):
             slug = pair[side]["slug"]
             prompt = pair[side]["prompt"]
-            pl, doc, tm = generate_one(pipe, prompt, dev, res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed)
+            pl, doc, tm = generate_one(pipe, prompt, dev, res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, use_diff_vec=args.diff_vec)
             plans.append(pl)
             docs.append(doc)
             slugs.append(slug)
@@ -231,13 +237,15 @@ def main():
     sheet.save(sheet_path, format="JPEG", quality=86, optimize=True)
 
     # Warm batch-1 CPU latency measurement
-    del pipe
-    if dev.type == "cuda":
-        torch.cuda.empty_cache()
-    torch.set_num_threads(args.cpu_threads)
-    pipe_cpu = load_v2_pipeline(args.unet_dir, args.base_model, torch.device("cpu"), torch.float32)
-    _, _, _ = generate_one(pipe_cpu, "Warmup prompt.", torch.device("cpu"), res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed)
-    _, _, cpu_tm = generate_one(pipe_cpu, mp["pairs"][0]["a"]["prompt"], torch.device("cpu"), res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed)
+    cpu_tm = {}
+    if not args.skip_cpu_bench:
+        del pipe
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+        torch.set_num_threads(args.cpu_threads)
+        pipe_cpu = load_v2_pipeline(args.unet_dir, args.base_model, torch.device("cpu"), torch.float32)
+        _, _, _ = generate_one(pipe_cpu, "Warmup prompt.", torch.device("cpu"), res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, use_diff_vec=False)
+        _, _, cpu_tm = generate_one(pipe_cpu, mp["pairs"][0]["a"]["prompt"], torch.device("cpu"), res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, use_diff_vec=False)
 
     report = {
         "architecture": "PaintGPT v2 (BK-SDM-Tiny LoRA-r64 merged @ 384 + TAESD + Det-512 native vectorizer)",
