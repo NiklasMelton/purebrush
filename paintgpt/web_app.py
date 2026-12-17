@@ -68,12 +68,33 @@ class PaintGPTEngine:
             self.load_error = str(e)
             print(f"[PaintGPT CPU] Load failed: {e}", flush=True)
 
-    def generate(self, prompt: str, mode: str = "sharp", steps: int = 12, cfg: float = 7.5, seed: int = 2026):
+    def _pil_to_b64(self, pil_im: Image.Image) -> str:
+        buf = io.BytesIO()
+        pil_im.save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    def generate(self, prompt: str, mode: str = "sharp", steps: int = 12, cfg: float = 7.5, seed: int = 2026, emit=None):
         if not self.ready or self.pipe is None:
             raise RuntimeError(self.load_error or "Model is still loading on CPU, please wait a few seconds.")
         with self._lock:
             t0 = time.perf_counter()
             gen = torch.Generator(device="cpu").manual_seed(int(seed))
+
+            def on_step_end(pipe, step_idx, timestep, callback_kwargs):
+                if emit is not None:
+                    cur_s = step_idx + 1
+                    payload = {"phase": f"Stage 1: Planning scene ({cur_s}/{int(steps)})", "step": cur_s, "total_steps": int(steps)}
+                    # Decode lightweight TAESD preview every 3 steps (~25ms on CPU)
+                    if cur_s % 3 == 0 or cur_s == int(steps):
+                        lat = callback_kwargs.get("latents")
+                        if lat is not None:
+                            with torch.inference_mode():
+                                dec = pipe.vae.decode(lat / pipe.vae.config.scaling_factor, return_dict=False)[0]
+                                img = ((dec[0].clamp(-1.0, 1.0) + 1.0) * 127.5).round().byte().permute(1, 2, 0).cpu().numpy()
+                                payload["preview_b64"] = self._pil_to_b64(Image.fromarray(img, mode="RGB"))
+                    emit("progress", payload)
+                return callback_kwargs
+
             with torch.inference_mode():
                 plan_pil = self.pipe(
                     prompt=prompt,
@@ -82,31 +103,40 @@ class PaintGPTEngine:
                     height=384,
                     width=384,
                     generator=gen,
+                    callback_on_step_end=on_step_end if emit is not None else None,
+                    callback_on_step_end_tensor_inputs=["latents"],
                 ).images[0]
             t1 = time.perf_counter()
+
+            plan_b64 = self._pil_to_b64(plan_pil)
+            if emit is not None:
+                emit("plan", {"plan_png_b64": plan_b64, "stage1_s": round(t1 - t0, 2)})
+
+            def on_strokes(batch, phase_label):
+                if emit is not None and batch:
+                    emit("strokes", {"strokes": batch, "phase": phase_label})
+
+            def on_progress(msg):
+                if emit is not None:
+                    emit("progress", {"phase": msg})
 
             arr = np.asarray(plan_pil, dtype=np.float32) / 255.0
             if mode == "fast":
                 arr_256 = np.asarray(plan_pil.resize((256, 256), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
-                doc, v_stats = vectorize_image(arr_256, VectorizerConfig(target_strokes=512))
+                doc, v_stats = vectorize_image(arr_256, VectorizerConfig(target_strokes=512), on_strokes=on_strokes)
             elif mode == "pure_cpu":
-                # Lighter step counts for practical CPU differentiable pure-brushstroke mode
                 dcfg = DiffVectorizerConfig(
                     n_broad=80, broad_steps=35,
                     n_mid=140, mid_steps=35,
                     n_fine=180, fine_steps=35,
                     n_micro=260, micro_steps=40,
                 )
-                doc, v_stats = vectorize_image_diff(arr, device=self.device, cfg=dcfg)
+                doc, v_stats = vectorize_image_diff(arr, device=self.device, cfg=dcfg, on_strokes=on_strokes, on_progress=on_progress)
             else:  # "sharp" (default Det-900 @ 384px)
-                doc, v_stats = vectorize_image(arr, VectorizerConfig(target_strokes=900))
+                doc, v_stats = vectorize_image(arr, VectorizerConfig(target_strokes=900), on_strokes=on_strokes)
             t2 = time.perf_counter()
 
-            buf = io.BytesIO()
-            plan_pil.save(buf, format="PNG")
-            plan_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-
-            return {
+            result = {
                 "doc": doc,
                 "plan_png_b64": plan_b64,
                 "timings": {
@@ -124,6 +154,9 @@ class PaintGPTEngine:
                     "device": f"CPU ({self.cpu_threads} threads)",
                 },
             }
+            if emit is not None:
+                emit("done", result)
+            return result
 
 
 def make_handler(engine: PaintGPTEngine, web_dir: Path, renderer_dir: Path):
@@ -162,7 +195,7 @@ def make_handler(engine: PaintGPTEngine, web_dir: Path, renderer_dir: Path):
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
-            if path != "/api/generate":
+            if path not in ("/api/generate", "/api/generate_stream"):
                 self._send_json(404, {"error": "Not found"})
                 return
             try:
@@ -176,10 +209,34 @@ def make_handler(engine: PaintGPTEngine, web_dir: Path, renderer_dir: Path):
                 steps = max(4, min(30, int(body.get("steps", 12))))
                 cfg = max(1.0, min(15.0, float(body.get("cfg", 7.5))))
                 seed = int(body.get("seed", 2026))
-                result = engine.generate(prompt=prompt, mode=mode, steps=steps, cfg=cfg, seed=seed)
-                self._send_json(200, result)
+
+                if path == "/api/generate":
+                    result = engine.generate(prompt=prompt, mode=mode, steps=steps, cfg=cfg, seed=seed)
+                    self._send_json(200, result)
+                    return
+
+                # SSE live streaming response
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                def emit(event_name: str, payload: dict):
+                    msg = f"event: {event_name}\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
+                    self.wfile.write(msg)
+                    self.wfile.flush()
+
+                try:
+                    engine.generate(prompt=prompt, mode=mode, steps=steps, cfg=cfg, seed=seed, emit=emit)
+                except Exception as e:
+                    emit("error", {"error": str(e)})
             except Exception as e:
-                self._send_json(500, {"error": str(e)})
+                try:
+                    self._send_json(500, {"error": str(e)})
+                except Exception:
+                    pass
 
     return Handler
 

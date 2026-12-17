@@ -356,6 +356,7 @@
           <button class="tab" data-view="paint">Vector Painting Only</button>
         </div>
         <div style="display:flex; gap:8px;">
+          <button class="btn-sec" id="replayBtn" disabled>▶ Replay Strokes</button>
           <button class="btn-sec" id="dlSvgBtn" disabled>Download SVG</button>
           <button class="btn-sec" id="dlJsonBtn" disabled>Download JSON</button>
         </div>
@@ -377,7 +378,7 @@
   </main>
 
   <script type="module">
-    import { drawingSvg } from "/renderer/drawing.js";
+    import { drawingSvg, strokeSvg, layeredStrokes, paper } from "/renderer/drawing.js";
 
     const promptEl = document.getElementById("prompt");
     const modeEl = document.getElementById("mode");
@@ -393,6 +394,7 @@
     const planBox = document.getElementById("planBox");
     const stageGrid = document.getElementById("stageGrid");
     const metricsEl = document.getElementById("metrics");
+    const replayBtn = document.getElementById("replayBtn");
     const dlSvgBtn = document.getElementById("dlSvgBtn");
     const dlJsonBtn = document.getElementById("dlJsonBtn");
     const historyWrap = document.getElementById("historyWrap");
@@ -400,7 +402,60 @@
 
     let currentResult = null;
     let currentSvg = "";
+    let replayTimer = null;
     const history = [];
+
+    function initLiveSvgCanvas() {
+      paintBox.innerHTML = `
+        <span class="art-label" id="paintLabel">Native drawing.js Vector Painting · 0 strokes</span>
+        <svg id="liveSvg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+          <rect width="100" height="100" fill="${paper}"/>
+          <g id="layer-0"></g>
+          <g id="layer-1"></g>
+          <g id="layer-2"></g>
+        </svg>
+      `;
+    }
+
+    function appendStrokesLive(strokes, totalSoFar, phaseLabel = "") {
+      for (const s of strokes) {
+        const layerIdx = Math.max(0, Math.min(2, s.layer ?? 0));
+        const g = document.getElementById(`layer-${layerIdx}`);
+        if (g) {
+          g.insertAdjacentHTML("beforeend", strokeSvg(s));
+        }
+      }
+      const lbl = document.getElementById("paintLabel");
+      if (lbl) {
+        lbl.textContent = phaseLabel
+          ? `${phaseLabel} · ${totalSoFar} strokes`
+          : `Native drawing.js Vector Painting · ${totalSoFar} strokes`;
+      }
+    }
+
+    function stopReplay() {
+      if (replayTimer) {
+        clearInterval(replayTimer);
+        replayTimer = null;
+      }
+    }
+
+    replayBtn.addEventListener("click", () => {
+      if (!currentResult || !currentResult.doc) return;
+      stopReplay();
+      initLiveSvgCanvas();
+      const ordered = layeredStrokes(currentResult.doc.strokes);
+      let idx = 0;
+      const batch = Math.max(1, Math.ceil(ordered.length / 90));
+      replayTimer = setInterval(() => {
+        const slice = ordered.slice(idx, idx + batch);
+        idx += slice.length;
+        appendStrokesLive(slice, idx, idx < ordered.length ? "Replaying strokes" : "Native drawing.js Vector Painting");
+        if (idx >= ordered.length) {
+          stopReplay();
+        }
+      }, 28);
+    });
 
     document.querySelectorAll(".chip").forEach(btn => {
       btn.addEventListener("click", () => {
@@ -439,6 +494,7 @@
         <span class="metric-pill">Strokes: <b>${res.stats.n_strokes}</b></span>
         <span class="metric-pill">JSON: <b>${res.stats.json_kb} KB</b></span>
       `;
+      replayBtn.disabled = false;
       dlSvgBtn.disabled = false;
       dlJsonBtn.disabled = false;
     }
@@ -502,15 +558,26 @@
     genBtn.addEventListener("click", async () => {
       const prompt = promptEl.value.trim();
       if (!prompt) return;
+      stopReplay();
       genBtn.disabled = true;
+      replayBtn.disabled = true;
+      dlSvgBtn.disabled = true;
+      dlJsonBtn.disabled = true;
       statusLine.classList.remove("err");
+      metricsEl.innerHTML = "";
+      initLiveSvgCanvas();
+      planBox.innerHTML = `<span class="art-label">Stage-1 Visual Plan</span><div class="placeholder">Denoising painting plan on CPU...</div>`;
+
       const tStart = performance.now();
+      let liveCount = 0;
+      let curPhase = "Stage 1: Planning scene...";
       const timer = setInterval(() => {
         const elapsed = ((performance.now() - tStart) / 1000).toFixed(1);
-        statusLine.textContent = `Painting on CPU... (${elapsed}s elapsed)`;
+        statusLine.textContent = `${curPhase} (${elapsed}s elapsed)`;
       }, 200);
+
       try {
-        const r = await fetch("/api/generate", {
+        const resp = await fetch("/api/generate_stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -521,11 +588,61 @@
             seed: Number(seedEl.value),
           }),
         });
-        const j = await r.json();
-        if (!r.ok) throw new Error(j.error || "Generation failed");
-        showResult(j);
-        addToHistory(prompt, j);
-        statusLine.textContent = `Done in ${j.timings.total_s}s (${j.stats.n_strokes} native strokes).`;
+        if (!resp.ok || !resp.body) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let finalRes = null;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() || "";
+
+          for (const frame of frames) {
+            let evName = "message";
+            let dataStr = "";
+            for (const line of frame.split("\n")) {
+              if (line.startsWith("event:")) evName = line.slice(6).trim();
+              else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+            }
+            if (!dataStr) continue;
+            const payload = JSON.parse(dataStr);
+
+            if (evName === "progress") {
+              if (payload.phase) curPhase = payload.phase;
+              if (payload.preview_b64) {
+                planBox.innerHTML = `<span class="art-label">Stage-1 Plan · Step ${payload.step}/${payload.total_steps}</span><img src="data:image/png;base64,${payload.preview_b64}" alt="Stage-1 Preview" />`;
+              }
+            } else if (evName === "plan") {
+              curPhase = "Stage 2: Painting brushstrokes live...";
+              planBox.innerHTML = `<span class="art-label">Stage-1 Visual Plan (${payload.stage1_s}s)</span><img src="data:image/png;base64,${payload.plan_png_b64}" alt="Stage-1 Plan" />`;
+            } else if (evName === "strokes") {
+              const batch = payload.strokes || [];
+              liveCount += batch.length;
+              if (payload.phase) curPhase = `${payload.phase} (${liveCount} strokes)`;
+              appendStrokesLive(batch, liveCount, payload.phase || "");
+            } else if (evName === "done") {
+              finalRes = payload;
+              break;
+            } else if (evName === "error") {
+              throw new Error(payload.error || "Streaming error");
+            }
+          }
+          if (finalRes) break;
+        }
+        try { await reader.cancel(); } catch (_) {}
+
+        if (finalRes) {
+          showResult(finalRes);
+          addToHistory(prompt, finalRes);
+          statusLine.textContent = `Done in ${finalRes.timings.total_s}s (${finalRes.stats.n_strokes} native strokes).`;
+        }
       } catch (e) {
         statusLine.textContent = `Error: ${e.message}`;
         statusLine.classList.add("err");

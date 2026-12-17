@@ -366,6 +366,8 @@ def vectorize_image_diff(
     target_rgb: np.ndarray,
     device: torch.device,
     cfg: Optional[DiffVectorizerConfig] = None,
+    on_strokes=None,
+    on_progress=None,
 ) -> Tuple[dict, dict]:
     """
     Soft-blended pure-brushstroke 4-stage differentiable vectorizer (0 neural params).
@@ -395,27 +397,46 @@ def vectorize_image_diff(
     all_strokes: List[dict] = []
 
     # Layer 0: Horizon gradient split
-    for f in fit_layer0_background(target_128, depth_128):
+    l0 = fit_layer0_background(target_128, depth_128)
+    for f in l0:
         all_strokes.append(f)
         rasterize_stroke_inplace(cur_128, f)
+    if on_strokes is not None and l0:
+        on_strokes(l0, "Layer 0: Horizon base")
 
     # Stage 1: Broad soft washes @ 128
+    if on_progress is not None:
+        on_progress("Stage 1/4: Optimizing broad soft washes...")
     s1, cur_128 = _optimize_stage(target_128, cur_128, cfg.n_broad, cfg.broad_steps, "broad", 0, device, cfg.seed + 10, focal_128)
     all_strokes.extend(s1)
+    if on_strokes is not None and s1:
+        on_strokes(s1, "Stage 1/4: Broad soft washes")
 
     # Stage 2: Mid soft-blended brushwork @ 128
+    if on_progress is not None:
+        on_progress("Stage 2/4: Optimizing mid glazed brushwork...")
     s2, cur_128 = _optimize_stage(target_128, cur_128, cfg.n_mid, cfg.mid_steps, "mid", 1, device, cfg.seed + 20, focal_128)
     all_strokes.extend(s2)
+    if on_strokes is not None and s2:
+        on_strokes(s2, "Stage 2/4: Mid glazed brushwork")
 
     # Stage 3: Fine feathered brushwork @ 192
+    if on_progress is not None:
+        on_progress("Stage 3/4: Optimizing fine feathered brushwork...")
     cur_192 = cv2.resize(cur_128, (192, 192), interpolation=cv2.INTER_LINEAR)
     s3, cur_192 = _optimize_stage(target_192, cur_192, cfg.n_fine, cfg.fine_steps, "fine", 2, device, cfg.seed + 30, focal_192)
     all_strokes.extend(s3)
+    if on_strokes is not None and s3:
+        on_strokes(s3, "Stage 3/4: Fine feathered brushwork")
 
     # Stage 4: Micro tiny-dab focal liner @ 256
+    if on_progress is not None:
+        on_progress("Stage 4/4: Optimizing micro focal liner...")
     cur_256 = cv2.resize(cur_192, (256, 256), interpolation=cv2.INTER_LINEAR)
     s4, cur_256 = _optimize_stage(target_256, cur_256, cfg.n_micro, cfg.micro_steps, "micro", 2, device, cfg.seed + 40, focal_256)
     all_strokes.extend(s4)
+    if on_strokes is not None and s4:
+        on_strokes(s4, "Stage 4/4: Micro focal liner")
 
     dt = time.perf_counter() - t0
     approx_psnr = float(-10.0 * math.log10(float(np.mean((target_256 - cur_256) ** 2)) + 1e-12))

@@ -499,6 +499,7 @@ def fit_layer2_painterly_strokes(
     focal_w: np.ndarray,
     max_strokes: int,
     deadline: Optional[float] = None,
+    on_strokes=None,
 ) -> List[dict]:
     """
     3-phase Layer 2 brushwork:
@@ -535,7 +536,8 @@ def fit_layer2_painterly_strokes(
     ]
 
     strokes = []
-    for budget, weight, step_len, max_steps, col_tol, nms_rad, p_min, p_max, e_boost in phases:
+    phase_names = ["Layer 2A: Medium brushwork", "Layer 2B: Fine brushwork", "Layer 2C: Hairline focal details"]
+    for p_idx, (budget, weight, step_len, max_steps, col_tol, nms_rad, p_min, p_max, e_boost) in enumerate(phases):
         if budget <= 0:
             continue
         weight_map = focal_w * (1.0 + e_boost * g_norm)
@@ -544,6 +546,7 @@ def fit_layer2_painterly_strokes(
         placed = 0
         attempts = 0
         max_attempts = budget * 3
+        emit_buf = []
 
         while placed < budget and attempts < max_attempts:
             if deadline is not None and time.perf_counter() >= deadline:
@@ -645,8 +648,15 @@ def fit_layer2_painterly_strokes(
             if new_mse < old_mse * 0.985:
                 strokes.append(stroke)
                 placed += 1
+                if on_strokes is not None:
+                    emit_buf.append(stroke)
+                    if len(emit_buf) >= 5:
+                        on_strokes(emit_buf, phase_names[p_idx])
+                        emit_buf = []
             else:
                 cur_np[by0:by1, bx0:bx1] = old_patch
+        if on_strokes is not None and emit_buf:
+            on_strokes(emit_buf, phase_names[p_idx])
 
     return strokes
 
@@ -654,6 +664,7 @@ def fit_layer2_painterly_strokes(
 def vectorize_image(
     target_rgb: np.ndarray,
     cfg: Optional[VectorizerConfig] = None,
+    on_strokes=None,
 ) -> Tuple[dict, dict]:
     """
     Convert an RGB image (H x W x 3, float32 in [0, 1] or uint8 in [0, 255], e.g. 256x256 or 384x384)
@@ -686,6 +697,8 @@ def vectorize_image(
     for f in l0_base:
         all_strokes.append(f)
         rasterize_stroke_inplace(cur_np, f)
+    if on_strokes is not None and l0_base:
+        on_strokes(l0_base, "Layer 0: Horizon & sky base")
 
     if cfg.l0_washes > 0:
         l0_w = fit_residual_round(
@@ -697,6 +710,8 @@ def vectorize_image(
             f["softness"] = 0.10
             all_strokes.append(f)
             rasterize_stroke_inplace(cur_np, f)
+        if on_strokes is not None and l0_w:
+            on_strokes(l0_w, "Layer 0: Atmospheric washes")
 
     rem_budget = max(16, cfg.target_strokes - len(all_strokes))
     l1_coarse_budget = max(8, int(round(rem_budget * cfg.l1_coarse_ratio)))
@@ -707,6 +722,7 @@ def vectorize_image(
         target_np, depth_np, focal_w, max_regions=l1_coarse_budget, seed=cfg.seed
     )
     n_l1a = 0
+    l1a_buf = []
     for _, _, _, m in ordered_regions:
         if deadline is not None and time.perf_counter() >= deadline:
             break
@@ -726,8 +742,15 @@ def vectorize_image(
         if new_mse < old_mse * 0.99:
             all_strokes.append(f)
             n_l1a += 1
+            if on_strokes is not None:
+                l1a_buf.append(f)
+                if len(l1a_buf) >= 3:
+                    on_strokes(l1a_buf, "Layer 1A: Main shapes & silhouettes")
+                    l1a_buf = []
         else:
             cur_np[y0:y1, x0:x1] = old_patch
+    if on_strokes is not None and l1a_buf:
+        on_strokes(l1a_buf, "Layer 1A: Main shapes & silhouettes")
 
     # 3. Layer 1B-D: 4-round crisp focal residual polygons down to micro features (eyes, glints)
     n_l1r = 0
@@ -754,11 +777,13 @@ def vectorize_image(
             all_strokes.append(f)
             rasterize_stroke_inplace(cur_np, f)
             n_l1r += 1
+        if on_strokes is not None and fills:
+            on_strokes(fills, f"Layer 1B: Focal detail pass {r_idx + 1}/{len(round_specs)}")
 
     # 4. Layer 2A/B/C: Painterly brushwork + ultra-fine hairline focal liner
     l2_total = max(0, cfg.target_strokes - len(all_strokes))
     l2_strokes = fit_layer2_painterly_strokes(
-        target_np, cur_np, grad_mag, focal_w, max_strokes=l2_total, deadline=deadline
+        target_np, cur_np, grad_mag, focal_w, max_strokes=l2_total, deadline=deadline, on_strokes=on_strokes
     )
     all_strokes.extend(l2_strokes)
 
