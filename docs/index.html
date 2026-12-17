@@ -344,6 +344,14 @@
         <button class="chip" data-p="Wooden fishing boats moored in a dark starry night harbor">Night Harbor</button>
       </div>
 
+      <label for="computeMode">Compute Mode</label>
+      <div style="margin-bottom: 14px;">
+        <select id="computeMode">
+          <option value="cloud" selected>Cloud Server (Free HF · 0 MB download)</option>
+          <option value="local">Local WebGPU (Browser GPU · 816 MB one-time download)</option>
+        </select>
+      </div>
+
       <label for="detail">Brushwork Detail</label>
       <div style="margin-bottom: 14px;">
         <select id="detail">
@@ -369,7 +377,7 @@
       </div>
 
       <div style="display:flex; gap:8px; margin-bottom:10px;">
-        <button class="btn-primary" id="genBtn">Load Model &amp; Paint</button>
+        <button class="btn-primary" id="genBtn">Generate Painting</button>
         <button class="btn-sec" id="randBtn" title="Randomize seed">🎲</button>
       </div>
 
@@ -382,18 +390,21 @@
       </div>
 
       <div class="status-line" id="statusLine">
-        Runs locally on your GPU via WebGPU (first run downloads ~815 MB compressed ONNX weights and caches them in your browser).
+        Free Hugging Face Cloud Server (0 MB download). Stage 2 brushstrokes paint live in your browser.
       </div>
 
       <details class="model-cfg">
-        <summary>Model Weights Source</summary>
+        <summary>Server &amp; Model Settings</summary>
         <div style="margin-top:8px;">
+          <label for="cloudServerUrl" style="margin-bottom:4px;">Cloud Server URL (HF Space)</label>
+          <input id="cloudServerUrl" type="text" style="font-size:12px; padding:7px 9px; margin-bottom:8px;" />
+          <label for="modelBaseUrl" style="margin-bottom:4px;">Local ONNX Weights URL (816 MB)</label>
           <input id="modelBaseUrl" type="text" style="font-size:12px; padding:7px 9px;" />
           <div style="margin-top:6px; display:flex; align-items:center; justify-content:space-between; gap:8px;">
             <label style="display:inline-flex; align-items:center; gap:6px; margin:0; text-transform:none; letter-spacing:0;">
-              <input id="forceWasm" type="checkbox" /> Force WASM CPU
+              <input id="forceWasm" type="checkbox" /> Force WASM CPU (local)
             </label>
-            <button class="btn-sec" id="reloadModelBtn" style="padding:4px 9px;">Reload Weights</button>
+            <button class="btn-sec" id="reloadModelBtn" style="padding:4px 9px;">Reload Local Weights</button>
           </div>
         </div>
       </details>
@@ -433,15 +444,19 @@
     import { drawingSvg, strokeSvg, layeredStrokes, paper } from "./drawing.js";
 
     const DEFAULT_HF_MODELS = "https://huggingface.co/NiklasMelton/paintgpt-onnx/resolve/main";
+    const DEFAULT_HF_SERVER = "https://niklasmelton-paintgpt-server.hf.space";
     const isLocalHost = ["localhost", "127.0.0.1", "0.0.0.0"].includes(location.hostname);
     const params = new URLSearchParams(location.search);
     const defaultModelBase = params.get("models") || (isLocalHost ? "../models/paintgpt-onnx" : DEFAULT_HF_MODELS);
+    const defaultServerUrl = params.get("server") || DEFAULT_HF_SERVER;
 
     const promptEl = document.getElementById("prompt");
+    const computeModeEl = document.getElementById("computeMode");
     const detailEl = document.getElementById("detail");
     const stepsEl = document.getElementById("steps");
     const cfgEl = document.getElementById("cfg");
     const seedEl = document.getElementById("seed");
+    const cloudServerEl = document.getElementById("cloudServerUrl");
     const modelBaseEl = document.getElementById("modelBaseUrl");
     const forceWasmEl = document.getElementById("forceWasm");
     const reloadModelBtn = document.getElementById("reloadModelBtn");
@@ -462,14 +477,44 @@
     const historyWrap = document.getElementById("historyWrap");
     const historyGrid = document.getElementById("historyGrid");
 
+    cloudServerEl.value = defaultServerUrl;
     modelBaseEl.value = defaultModelBase;
+    if (params.get("mode") === "local") computeModeEl.value = "local";
 
     const worker = new Worker("./worker.js", { type: "module" });
 
     let modelReady = false;
+    let localDeviceLabel = "WebGPU";
     let loading = false;
     let generating = false;
     let pendingGenerate = false;
+
+    function syncModeUI() {
+      if (generating || loading) return;
+      statusLine.classList.remove("err");
+      if (computeModeEl.value === "cloud") {
+        statusDot.classList.add("ready");
+        statusText.textContent = "Ready · Cloud (0 MB)";
+        genBtn.textContent = "Generate Painting";
+        genBtn.disabled = false;
+        statusLine.textContent = "Free Hugging Face Cloud Server (0 MB download, ~35–60s on free CPU). Stage 2 paints live in your browser.";
+      } else {
+        if (modelReady) {
+          statusDot.classList.add("ready");
+          statusText.textContent = `Ready · ${localDeviceLabel}`;
+          genBtn.textContent = "Generate Painting";
+          statusLine.textContent = `Local model loaded on ${localDeviceLabel}. Ready to paint (~16s)!`;
+        } else {
+          statusDot.classList.remove("ready");
+          statusText.textContent = "Local · Not loaded";
+          genBtn.textContent = "Load Local Model (816 MB) & Paint";
+          statusLine.textContent = "Local WebGPU downloads ~816 MB of compressed ONNX weights once (cached in your browser) for fast ~16s private on-device painting.";
+        }
+        genBtn.disabled = false;
+      }
+    }
+    computeModeEl.addEventListener("change", syncModeUI);
+    syncModeUI();
     let currentResult = null;
     let currentSvg = "";
     let strokeQueue = [];
@@ -611,6 +656,111 @@
       });
     }
 
+    async function decodeImageBlobToRgbFloat(blob) {
+      const bitmap = await createImageBitmap(blob);
+      const W = bitmap.width;
+      const H = bitmap.height;
+      const canvas = document.createElement("canvas");
+      canvas.width = W;
+      canvas.height = H;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(bitmap, 0, 0);
+      bitmap.close();
+      const rgba = ctx.getImageData(0, 0, W, H).data;
+      const hw = H * W;
+      const rgbFloat = new Float32Array(hw * 3);
+      for (let i = 0; i < hw; i++) {
+        rgbFloat[i * 3] = rgba[i * 4] / 255.0;
+        rgbFloat[i * 3 + 1] = rgba[i * 4 + 1] / 255.0;
+        rgbFloat[i * 3 + 2] = rgba[i * 4 + 2] / 255.0;
+      }
+      return { rgbFloat, H, W };
+    }
+
+    async function startCloudGenerate() {
+      const prompt = promptEl.value.trim();
+      if (!prompt || generating) return;
+      generating = true;
+      stopPaintingLoop();
+      paintedCount = 0;
+      liveCount = 0;
+      genBtn.disabled = true;
+      replayBtn.disabled = true;
+      dlSvgBtn.disabled = true;
+      dlJsonBtn.disabled = true;
+      statusLine.classList.remove("err");
+      metricsEl.innerHTML = "";
+      initLiveSvgCanvas();
+
+      const steps = Math.max(4, Math.min(16, Number(stepsEl.value) || 8));
+      const cfg = Math.max(1.0, Math.min(8.0, Number(cfgEl.value) || 1.0));
+      const seed = Number(seedEl.value) || 2026;
+      const base = cloudServerEl.value.trim().replace(/\/+$/, "");
+
+      tStart = performance.now();
+      curPhase = "Stage 1: Generating plan on HF Cloud Server...";
+      if (genTimer) clearInterval(genTimer);
+      genTimer = setInterval(() => {
+        const elapsed = ((performance.now() - tStart) / 1000).toFixed(1);
+        statusLine.textContent = `${curPhase} (${elapsed}s elapsed)`;
+      }, 200);
+
+      try {
+        let resp = null;
+        for (let attempt = 0; attempt < 20; attempt++) {
+          resp = await fetch(`${base}/api/plan`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ prompt, steps, cfg, seed }),
+          });
+          if (resp.status === 503) {
+            curPhase = "Waking up free HF Cloud Server & loading weights...";
+            await new Promise((r) => setTimeout(r, 4000));
+            continue;
+          }
+          break;
+        }
+        if (!resp || !resp.ok) {
+          let errMsg = `Cloud server returned HTTP ${resp ? resp.status : "error"}`;
+          try {
+            const j = await resp.json();
+            if (j.error) errMsg = j.error;
+          } catch (_) {}
+          throw new Error(errMsg);
+        }
+
+        const stage1Header = Number(resp.headers.get("X-Stage1-Seconds") || 0);
+        const deviceLabel = resp.headers.get("X-Device") || "HF Cloud";
+        const stage1S = stage1Header > 0 ? stage1Header : Math.round(((performance.now() - tStart) / 1000) * 100) / 100;
+        const blob = await resp.blob();
+        const { rgbFloat, H, W } = await decodeImageBlobToRgbFloat(blob);
+
+        curPhase = "Stage 2: Painting pure brushstrokes 1-by-1...";
+        worker.postMessage(
+          {
+            type: "vectorize_plan",
+            rgbFloat,
+            H,
+            W,
+            detail: detailEl.value,
+            stage1_s: stage1S,
+            deviceLabel,
+            seed,
+            steps,
+            cfg,
+          },
+          [rgbFloat.buffer]
+        );
+      } catch (err) {
+        if (genTimer) { clearInterval(genTimer); genTimer = null; }
+        stopPaintingLoop();
+        generating = false;
+        genBtn.disabled = false;
+        statusLine.textContent = `Cloud Error: ${err?.message || err} (Tip: you can switch to Local WebGPU mode above.)`;
+        statusLine.classList.add("err");
+      }
+    }
+
     function startGenerate() {
       const prompt = promptEl.value.trim();
       if (!prompt || generating) return;
@@ -638,8 +788,8 @@
         type: "generate",
         prompt,
         detail: detailEl.value,
-        steps: Math.max(4, Math.min(30, Number(stepsEl.value) || 16)),
-        cfg: Math.max(1.0, Math.min(15.0, Number(cfgEl.value) || 7.5)),
+        steps: Math.max(4, Math.min(30, Number(stepsEl.value) || 8)),
+        cfg: Math.max(1.0, Math.min(15.0, Number(cfgEl.value) || 1.0)),
         seed: Number(seedEl.value) || 2026,
       });
     }
@@ -659,6 +809,7 @@
       } else if (msg.type === "ready") {
         loading = false;
         modelReady = true;
+        localDeviceLabel = msg.device;
         progressWrap.style.display = "none";
         statusDot.classList.add("ready");
         statusText.textContent = `Ready · ${msg.device}`;
@@ -710,7 +861,9 @@
     };
 
     genBtn.addEventListener("click", () => {
-      if (!modelReady) {
+      if (computeModeEl.value === "cloud") {
+        startCloudGenerate();
+      } else if (!modelReady) {
         pendingGenerate = true;
         startLoad();
       } else {
@@ -719,6 +872,7 @@
     });
 
     reloadModelBtn.addEventListener("click", () => {
+      computeModeEl.value = "local";
       pendingGenerate = false;
       startLoad();
     });

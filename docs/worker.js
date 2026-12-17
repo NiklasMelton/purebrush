@@ -336,6 +336,41 @@ async function generate({ prompt, steps = 8, cfg = 1.0, seed = 2026, detail = "h
   });
 }
 
+function vectorizePlan({ rgbFloat, H, W, detail = "high", stage1_s = 0, deviceLabel = "HF Cloud", seed = 2026, steps = 8, cfg = 1.0 }) {
+  const t1 = performance.now();
+  post("plan", { stage1_s });
+
+  const preset = DETAIL_PRESETS[detail] || DETAIL_PRESETS.high;
+  const vecRes = vectorizeImageDiff(rgbFloat, H, W, {
+    ...preset,
+    seed: 42,
+    onProgress: (msg) => post("progress", { phase: `Stage 2: ${msg}` }),
+    onStrokes: (batch, phaseLabel) => post("strokes", { strokes: batch, phase: phaseLabel }),
+  });
+
+  const stage2S = Math.round(((performance.now() - t1) / 1000) * 100) / 100;
+  const totalS = Math.round((stage1_s + stage2S) * 100) / 100;
+  const jsonKb = Math.round((JSON.stringify(vecRes.doc).length / 1024) * 10) / 10;
+
+  post("done", {
+    doc: vecRes.doc,
+    timings: {
+      stage1_s,
+      stage2_s: stage2S,
+      total_s: totalS,
+    },
+    stats: {
+      n_strokes: vecRes.doc.strokes.length,
+      json_kb: jsonKb,
+      mode: "pure_brushstrokes",
+      seed,
+      steps,
+      cfg,
+      device: deviceLabel,
+    },
+  });
+}
+
 self.onmessage = async (ev) => {
   const { type, ...data } = ev.data || {};
   try {
@@ -343,6 +378,8 @@ self.onmessage = async (ev) => {
       await loadModels(data);
     } else if (type === "generate") {
       await generate(data);
+    } else if (type === "vectorize_plan") {
+      vectorizePlan(data);
     }
   } catch (err) {
     post("error", { error: err?.message || String(err) });

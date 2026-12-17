@@ -1,0 +1,57 @@
+"""Deploy both the HF Cloud Space (NiklasMelton/paintgpt-server) and Local WebGPU weights (NiklasMelton/paintgpt-onnx)."""
+from pathlib import Path
+from huggingface_hub import HfApi
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SPACE_DIR = REPO_ROOT / "space"
+ONNX_DIR = REPO_ROOT / "models" / "paintgpt-onnx"
+
+SPACE_REPO = "NiklasMelton/paintgpt-server"
+MODEL_REPO = "NiklasMelton/paintgpt-onnx"
+
+MODEL_FILES = [
+    "manifest.json",
+    "text_encoder.onnx",
+    "text_encoder.onnx_data.pgq",
+    "taesd_decoder.onnx",
+    "unet.onnx",
+    "unet.onnx_data.pgq",
+]
+
+
+def main():
+    api = HfApi()
+    who = api.whoami()
+    print(f"Authenticated on Hugging Face as: {who.get('name') or who.get('fullname')}", flush=True)
+
+    # 1. Deploy Docker Space (Free CPU Basic)
+    print(f"\n[1/2] Deploying HF Docker Space -> https://huggingface.co/spaces/{SPACE_REPO}", flush=True)
+    api.create_repo(repo_id=SPACE_REPO, repo_type="space", space_sdk="docker", exist_ok=True)
+    for name in ("README.md", "Dockerfile", "requirements.txt", "app.py"):
+        api.upload_file(
+            path_or_fileobj=str(SPACE_DIR / name),
+            path_in_repo=name,
+            repo_id=SPACE_REPO,
+            repo_type="space",
+            commit_message=f"Deploy {name} for PaintGPT Cloud Stage-1 server",
+        )
+    print(f"  Space live at: https://niklasmelton-paintgpt-server.hf.space", flush=True)
+
+    # 2. Upload 816 MB Mixed PGQ weights for optional Local WebGPU mode
+    print(f"\n[2/2] Uploading 816 MB Mixed PGQ weights -> https://huggingface.co/{MODEL_REPO}", flush=True)
+    api.create_repo(repo_id=MODEL_REPO, repo_type="model", exist_ok=True)
+    for idx, name in enumerate(MODEL_FILES, 1):
+        p = ONNX_DIR / name
+        print(f"  [{idx}/{len(MODEL_FILES)}] Uploading {name} ({p.stat().st_size / 1e6:.2f} MB)...", flush=True)
+        api.upload_file(
+            path_or_fileobj=str(p),
+            path_in_repo=name,
+            repo_id=MODEL_REPO,
+            repo_type="model",
+            commit_message=f"Update {name} (DreamShaper-8 + Hyper-SD 8-step Mixed PGQ)",
+        )
+    print("\nAll Hugging Face deployments complete!", flush=True)
+
+
+if __name__ == "__main__":
+    main()
