@@ -75,7 +75,7 @@ def load_v2_pipeline(unet_dir: str, base_model: str, device: torch.device, dtype
 
 
 @torch.inference_mode()
-def generate_one(pipe, prompt: str, device: torch.device, res=384, steps=12, cfg=7.5, strokes=512, seed=2026):
+def generate_one(pipe, prompt: str, device: torch.device, res=384, steps=12, cfg=7.5, strokes=900, seed=2026):
     sync_device(device)
     t0 = time.perf_counter()
     # MPS generator works cleanly on CPU seed or device
@@ -92,8 +92,8 @@ def generate_one(pipe, prompt: str, device: torch.device, res=384, steps=12, cfg
     sync_device(device)
     t1 = time.perf_counter()
 
-    plan_256 = plan_hi.resize((256, 256), Image.Resampling.LANCZOS)
-    doc, v_stats = vectorize_image(np.asarray(plan_256, dtype=np.float32) / 255.0, VectorizerConfig(target_strokes=strokes))
+    # Vectorize directly at native plan resolution (384x384) to preserve fine eyes, beaks, and highlights
+    doc, v_stats = vectorize_image(np.asarray(plan_hi, dtype=np.float32) / 255.0, VectorizerConfig(target_strokes=strokes))
     t2 = time.perf_counter()
 
     timings = {
@@ -103,7 +103,7 @@ def generate_one(pipe, prompt: str, device: torch.device, res=384, steps=12, cfg
         "n_strokes": v_stats["n_strokes"],
         "json_kb": round(len(json.dumps(doc)) / 1024.0, 1),
     }
-    return plan_256, doc, timings
+    return plan_hi, doc, timings
 
 
 def render_docs_native(docs, svg2drawing_js, tmp_dir, size=256):
@@ -143,7 +143,7 @@ def main():
     ap.add_argument("--res", type=int, default=384)
     ap.add_argument("--steps", type=int, default=12)
     ap.add_argument("--cfg", type=float, default=7.5)
-    ap.add_argument("--strokes", type=int, default=512)
+    ap.add_argument("--strokes", type=int, default=900)
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--prompt", default="", help="Single prompt mode")
     ap.add_argument("--out-json", default="")
@@ -202,12 +202,12 @@ def main():
             (out_dir / f"{slug}.json").write_text(json.dumps(doc))
 
     with tempfile.TemporaryDirectory() as td:
-        paints, val_st = render_docs_native(docs, args.svg2drawing, td, size=256)
+        paints, val_st = render_docs_native(docs, args.svg2drawing, td, size=args.res)
 
     psnrs = []
     for pl, pt in zip(plans, paints):
-        a = np.asarray(pl, dtype=np.float32) / 255.0
-        b = np.asarray(pt, dtype=np.float32) / 255.0
+        a = np.asarray(pl.resize((256, 256), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+        b = np.asarray(pt.resize((256, 256), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
         psnrs.append(float(-10.0 * math.log10(float(np.mean((a - b) ** 2)) + 1e-12)))
 
     # Contact sheet (12 rows x 4 cols: [Plan A | Paint A | Plan B | Paint B])

@@ -24,7 +24,7 @@ BASE=/mnt/stor/scratch/nmmz76/codex/paintgpt-data
 VENV=$BASE/venv
 HF_HOME=$BASE/hf-home
 UNET_DIR=${UNET_DIR:-$BASE/models/v2/tier_b_lora_r64_384/unet_merged_best}
-OUT_DIR=$BASE/results_v2/e2e_final
+OUT_DIR=$BASE/results_v2/e2e_final_sharp
 
 mkdir -p "$OUT_DIR"
 
@@ -47,7 +47,7 @@ run python3 "$SRC/paintgpt/generate_v2.py" \
   --res 384 \
   --steps 12 \
   --cfg 7.5 \
-  --strokes 512 \
+  --strokes 900 \
   --cpu-threads 4
 
 echo "=== PaintGPT v2 Final E2E Evaluation Complete ==="
