@@ -105,6 +105,11 @@ def load_pipeline(planner_ckpt, ae_ckpt, painter_ckpt, bpe_path, device, dtype):
 
 @torch.inference_mode()
 def run_one(prompt, tok, T_mod, P_mod, A_dec, V_mod, z_mean, z_std, device, dtype, flow_steps=20, cfg_scale=4.5, seed=2026):
+    def _sync():
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+    _sync()
     t0 = time.perf_counter()
     ids_c, m_c = encode_text_bpe(tok, prompt, max_len=T_mod.cfg.max_seq_len)
     ids_u, m_u = encode_text_bpe(tok, "", max_len=T_mod.cfg.max_seq_len)
@@ -112,6 +117,7 @@ def run_one(prompt, tok, T_mod, P_mod, A_dec, V_mod, z_mean, z_std, device, dtyp
     mask = torch.tensor([m_c, m_u], dtype=torch.bool, device=device)
 
     seq, pool = T_mod(ids, mask)
+    _sync()
     t_txt = time.perf_counter()
 
     gen = torch.Generator(device=device).manual_seed(seed)
@@ -120,15 +126,18 @@ def run_one(prompt, tok, T_mod, P_mod, A_dec, V_mod, z_mean, z_std, device, dtyp
         seq[1:2], pool[1:2], mask[1:2],
         steps=flow_steps, cfg_scale=cfg_scale, generator=gen,
     )
+    _sync()
     t_plan = time.perf_counter()
 
     plan_t = A_dec((z * z_std + z_mean).to(dtype)).clamp(-1.0, 1.0)
+    _sync()
     t_dec = time.perf_counter()
 
     blank = make_blank_canvas(256).unsqueeze(0).to(device=device, dtype=dtype)
     pix9 = torch.cat([plan_t, blank, plan_t - blank], dim=1)
     toks = V_mod.generate_fast(pix9, max_new_tokens=3180, temperature=0.60, top_p=0.92)
     doc = decode_tokens(toks[0].cpu().tolist())
+    _sync()
     t_vec = time.perf_counter()
 
     timings = {
