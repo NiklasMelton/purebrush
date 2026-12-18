@@ -6,13 +6,17 @@
 
 ## Examples
 
+<p align="center">
+  <img src="assets/examples/t2p_fox_timelapse.gif" width="420" alt="PureBrush brushstroke timelapse — Red Fox in a snowy birch forest" />
+</p>
+
 ### Text-to-Paint (Generated from Text Prompts)
 
 Generated end-to-end (Stage 1 visual planner → Stage 2 pure-brushstroke vectorizer, `Ultra` detail preset @ 320px, rendered natively via `renderer/drawing.js`):
 
 | | | | |
 | :---: | :---: | :---: | :---: |
-| ![Copper teapot](assets/examples/t2p_teapot.png) | ![Red fox painting timelapse](assets/examples/t2p_fox_timelapse.gif) | ![Blue cottage](assets/examples/t2p_cottage.png) | ![Lantern bridge](assets/examples/t2p_bridge.png) |
+| ![Copper teapot](assets/examples/t2p_teapot.png) | ![Red fox](assets/examples/t2p_fox.png) | ![Blue cottage](assets/examples/t2p_cottage.png) | ![Lantern bridge](assets/examples/t2p_bridge.png) |
 | *"A gleaming copper teapot beside two fresh lemons on a linen cloth"* | *"A red fox sitting in a quiet snowy birch forest"* | *"A stone cottage with a bright blue roof beside a garden path"* | *"An arched stone bridge over a misty river with a glowing warm lantern"* |
 
 ### Image-to-Paint (0 Neural Weights · Pure Brushstroke Conversion)
