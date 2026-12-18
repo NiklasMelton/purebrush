@@ -12,8 +12,8 @@ Generated end-to-end (Stage 1 visual planner → Stage 2 pure-brushstroke vector
 
 | | | | |
 | :---: | :---: | :---: | :---: |
-| ![Copper teapot](assets/examples/t2p_teapot.png) | ![Snowy robin](assets/examples/t2p_robin.png) | ![Blue cottage](assets/examples/t2p_cottage.png) | ![Lantern bridge](assets/examples/t2p_bridge.png) |
-| *"A gleaming copper teapot beside two fresh lemons on a linen cloth"* | *"A small red-breasted robin perched on a snowy branch against a pastel winter sky"* | *"A stone cottage with a bright blue roof beside a garden path"* | *"An arched stone bridge over a misty river with a glowing warm lantern"* |
+| ![Copper teapot](assets/examples/t2p_teapot.png) | ![Red fox](assets/examples/t2p_fox.png) | ![Blue cottage](assets/examples/t2p_cottage.png) | ![Lantern bridge](assets/examples/t2p_bridge.png) |
+| *"A gleaming copper teapot beside two fresh lemons on a linen cloth"* | *"A red fox sitting in a quiet snowy birch forest"* | *"A stone cottage with a bright blue roof beside a garden path"* | *"An arched stone bridge over a misty river with a glowing warm lantern"* |
 
 ### Image-to-Paint (0 Neural Weights · Pure Brushstroke Conversion)
 
