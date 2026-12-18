@@ -1,8 +1,8 @@
 """
 Python / PyTorch autograd bridge for the tile-parallel C++17 CPU differentiable
-brushstroke rasterizer (`paintgpt/_diff_raster_cpu.cpp`).
+brushstroke rasterizer (`purebrush/_diff_raster_cpu.cpp`).
 
-Compiles the shared library lazily into `paintgpt/__pycache__/` (gitignored)
+Compiles the shared library lazily into `purebrush/__pycache__/` (gitignored)
 on first use and falls back cleanly if no C++ compiler is available.
 """
 import ctypes

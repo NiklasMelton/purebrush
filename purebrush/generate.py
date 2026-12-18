@@ -1,24 +1,24 @@
 """
-PaintGPT — Standalone Text-to-Painting Generator & End-to-End Evaluator.
+PureBrush — Standalone Text-to-Painting Generator & End-to-End Evaluator.
 
 Architecture (~984M unique inference params):
   - Stage 1: DreamShaper-8 (SD 1.5) + Hyper-SD 8-step LoRA merged UNet (859.5M)
              + CLIP Text Encoder (123.1M) + TAESD Tiny AutoEncoder Decoder (1.2M),
              DDIM trailing scheduler (8 steps @ 512x512, CFG 1.0 single-pass)
-  - Stage 2: 0-Parameter Pure-Brushstroke Differentiable Vectorizer (paintgpt/diff_vectorizer.py,
+  - Stage 2: 0-Parameter Pure-Brushstroke Differentiable Vectorizer (purebrush/diff_vectorizer.py,
              with tile-parallel C++17 CPU acceleration) or optional fast hybrid vectorizer
-             (paintgpt/plan_vectorizer.py), emitting native renderer/drawing.js (version: 1) JSON.
+             (purebrush/plan_vectorizer.py), emitting native renderer/drawing.js (version: 1) JSON.
 
 Runs on Apple Silicon (MPS), CUDA GPU, or CPU.
 
 Examples:
   # Generate a single painting:
-  python3 paintgpt/generate.py \
+  python3 purebrush/generate.py \
     --prompt "A gleaming copper teapot beside two fresh lemons on a linen cloth" \
     --out-json teapot.json --out-plan teapot_plan.png
 
   # Run full 24-prompt minimal-pair evaluation + latency benchmark:
-  python3 paintgpt/generate.py \
+  python3 purebrush/generate.py \
     --eval-minimal-pairs eval/minimal_pair_prompts.json \
     --svg2drawing renderer/svg2drawing.mjs \
     --out-dir results/e2e_eval
@@ -40,8 +40,8 @@ from transformers import CLIPTextModel, CLIPTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
-from paintgpt.diff_vectorizer import DiffVectorizerConfig, vectorize_image_diff  # noqa: E402
-from paintgpt.plan_vectorizer import VectorizerConfig, vectorize_image  # noqa: E402
+from purebrush.diff_vectorizer import DiffVectorizerConfig, vectorize_image_diff  # noqa: E402
+from purebrush.plan_vectorizer import VectorizerConfig, vectorize_image  # noqa: E402
 
 
 def count_params(m):
@@ -162,7 +162,7 @@ def render_docs_native(docs, svg2drawing_js, tmp_dir, size=256):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--unet-dir", default=str(REPO_ROOT / "models" / "paintgpt-unet"), help="Path to merged PaintGPT UNet directory")
+    ap.add_argument("--unet-dir", default=str(REPO_ROOT / "models" / "purebrush-unet"), help="Path to merged PureBrush UNet directory")
     ap.add_argument("--base-model", default="Lykon/dreamshaper-8")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     ap.add_argument("--res", type=int, default=512)
@@ -269,7 +269,7 @@ def main():
         _, _, cpu_tm = generate_one(pipe_cpu, mp["pairs"][0]["a"]["prompt"], torch.device("cpu"), res=args.res, steps=args.steps, cfg=args.cfg, strokes=args.strokes, seed=args.seed, vectorizer=args.vectorizer)
 
     report = {
-        "architecture": f"PaintGPT (DreamShaper-8 + Hyper-SD 8-step merged @ {args.res} + TAESD + {args.vectorizer} native vectorizer)",
+        "architecture": f"PureBrush (DreamShaper-8 + Hyper-SD 8-step merged @ {args.res} + TAESD + {args.vectorizer} native vectorizer)",
         "params_M": params,
         "res": args.res,
         "steps": args.steps,

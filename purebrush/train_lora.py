@@ -1,5 +1,5 @@
 """
-PaintGPT Stage-1 Trainer: Painterly + Spatial-Grounded LoRA Fine-Tuning of BK-SDM-Tiny (~447.7M total).
+PureBrush Stage-1 Trainer: Painterly + Spatial-Grounded LoRA Fine-Tuning of BK-SDM-Tiny (~447.7M total).
 
 Trains rank-64 LoRA adapters (pure PyTorch, zero peft dependency) on all attention & FFN projections
 of nota-ai/bk-sdm-tiny's 323M UNet at 384x384 (48x48 latent):
@@ -8,7 +8,7 @@ of nota-ai/bk-sdm-tiny's 323M UNet at 384x384 (48x48 latent):
   - Fixes left/right spatial obedience via 4x spatial-caption upsampling + synchronized horizontal flip
   - Strips verbose "The painting features/depicts..." boilerplate 60% of the time for concise prompt support
   - Uses Min-SNR-gamma (gamma=5.0) + noise offset (0.05) + EMA (0.999)
-  - Exports a standard merged diffusers UNet2DConditionModel (`paintgpt-unet/`) with ZERO extra
+  - Exports a standard merged diffusers UNet2DConditionModel (`purebrush-unet/`) with ZERO extra
     inference params (447.7M total with TAESD 1.2M + CLIP 123M + UNet 323M + 0-param Stage-2 vectorizer).
 
 Preemption-safe: atomic checkpoint_latest.pt + auto-resume. Supports single-GPU or torchrun DDP.
@@ -41,7 +41,7 @@ from diffusers import AutoencoderTiny, DDPMScheduler, DPMSolverMultistepSchedule
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from paintgpt.plan_vectorizer import VectorizerConfig, vectorize_image  # noqa: E402
+from purebrush.plan_vectorizer import VectorizerConfig, vectorize_image  # noqa: E402
 
 
 def swap_left_right_text(text: str) -> str:
@@ -559,8 +559,8 @@ def main():
                     if val_loss < best_val:
                         best_val = val_loss
                         atomic_save({"step": step, "val_loss": val_loss, "rank": args.rank, "alpha": args.alpha, "ema_lora": ema_lora}, out_dir / "lora_best.pt")
-                        export_merged_unet(args.base_model, ema_lora, args.rank, args.alpha, out_dir / "paintgpt-unet")
-                        print(f"step {step}/{args.steps} | Exported new best merged UNet -> {out_dir / 'paintgpt-unet'}", flush=True)
+                        export_merged_unet(args.base_model, ema_lora, args.rank, args.alpha, out_dir / "purebrush-unet")
+                        print(f"step {step}/{args.steps} | Exported new best merged UNet -> {out_dir / 'purebrush-unet'}", flush=True)
 
                 if world_size > 1:
                     dist.barrier()

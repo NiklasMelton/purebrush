@@ -1,7 +1,7 @@
 /**
- * PaintGPT Stage-2 Differentiable Pure-Brushstroke Vectorizer (Browser JS / ES Module)
+ * PureBrush Stage-2 Differentiable Pure-Brushstroke Vectorizer (Browser JS / ES Module)
  *
- * Exact mathematical port of paintgpt/diff_vectorizer.py + paintgpt/_diff_raster_cpu.cpp
+ * Exact mathematical port of purebrush/diff_vectorizer.py + purebrush/_diff_raster_cpu.cpp
  * using zero external dependencies and Float32Array typed buffers for fast JIT execution
  * inside a browser Web Worker (or Node.js).
  *
@@ -525,7 +525,7 @@ function catmullRomBackward(gradPts, wmArr, wnArr, N, gradCtrl) {
   }
 }
 
-// Tile-culled differentiable rasterizer matching paintgpt/_diff_raster_cpu.cpp
+// Tile-culled differentiable rasterizer matching purebrush/_diff_raster_cpu.cpp
 function precomputeStrokes(N, M, H, W, pts, rSeg, alphas, softness, sp, tileStrokes, nTilesX, nTilesY) {
   const S = M + 1;
   const invDx = W > 1 ? (W - 1) / 99.0 : 1.0;

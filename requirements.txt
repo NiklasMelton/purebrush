@@ -6,5 +6,5 @@ safetensors>=0.4.0
 numpy>=1.26.0
 opencv-python-headless>=4.9.0
 pillow>=10.0.0
-# Optional: required only for LoRA training (paintgpt/train_lora.py)
+# Optional: required only for LoRA training (purebrush/train_lora.py)
 pyarrow>=15.0.0

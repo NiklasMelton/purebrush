@@ -1,11 +1,11 @@
 """
-Export PaintGPT Stage-1 models (CLIP Text Encoder, LoRA-merged BK-SDM-Tiny UNet,
+Export PureBrush Stage-1 models (CLIP Text Encoder, LoRA-merged SD 1.5 / BK-SDM-Tiny UNet,
 and TAESD Decoder) to browser-ready ONNX format for ONNX Runtime Web (WebGPU / WASM).
 
 Usage:
-  .venv/bin/python paintgpt/export_onnx.py \
-    --unet-dir models/paintgpt-unet \
-    --out-dir models/paintgpt-onnx \
+  .venv/bin/python purebrush/export_onnx.py \
+    --unet-dir models/purebrush-unet \
+    --out-dir models/purebrush-onnx \
     --precision fp16
 
 Outputs in --out-dir:
@@ -601,9 +601,9 @@ def export_all(unet_dir: Path, base_model: str, out_dir: Path, precision: str, v
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--unet-dir", default=str(REPO_ROOT / "models" / "paintgpt-unet"))
+    ap.add_argument("--unet-dir", default=str(REPO_ROOT / "models" / "purebrush-unet"))
     ap.add_argument("--base-model", default="Lykon/dreamshaper-8")
-    ap.add_argument("--out-dir", default=str(REPO_ROOT / "models" / "paintgpt-onnx"))
+    ap.add_argument("--out-dir", default=str(REPO_ROOT / "models" / "purebrush-onnx"))
     ap.add_argument("--precision", default="mixed_pgq", choices=["mixed_pgq", "fp16", "int8", "q4", "fp32"])
     ap.add_argument("--no-verify", action="store_true")
     args = ap.parse_args()

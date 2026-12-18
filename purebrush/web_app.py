@@ -1,5 +1,5 @@
 """
-PaintGPT Local CPU Web Studio Server.
+PureBrush Local CPU Web Studio Server.
 
 Zero external web-framework dependencies (uses Python stdlib ThreadingHTTPServer).
 Runs Stage-1 (BK-SDM-Tiny LoRA-merged @ 384 + TAESD) and Stage-2 (pure-brushstroke
@@ -8,7 +8,7 @@ strictly on CPU, and serves renderer/drawing.js directly to the browser so the n
 version-1 vector painting streams live 1-by-1 as SVG.
 
 Usage:
-  .venv/bin/python paintgpt/web_app.py --port 7860 --cpu-threads 8
+  .venv/bin/python purebrush/web_app.py --port 7860 --cpu-threads 8
 """
 import argparse
 import base64
@@ -29,8 +29,8 @@ from transformers import CLIPTextModel, CLIPTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
-from paintgpt.diff_vectorizer import DiffVectorizerConfig, vectorize_image_diff  # noqa: E402
-from paintgpt.plan_vectorizer import VectorizerConfig, vectorize_image  # noqa: E402
+from purebrush.diff_vectorizer import DiffVectorizerConfig, vectorize_image_diff  # noqa: E402
+from purebrush.plan_vectorizer import VectorizerConfig, vectorize_image  # noqa: E402
 
 
 def _from_pretrained_local_first(cls, *args, **kwargs):
@@ -40,7 +40,7 @@ def _from_pretrained_local_first(cls, *args, **kwargs):
         return cls.from_pretrained(*args, **kwargs)
 
 
-class PaintGPTEngine:
+class PureBrushEngine:
     def __init__(self, unet_dir: str, base_model: str = "Lykon/dreamshaper-8", cpu_threads: int = 8):
         self.unet_dir = unet_dir
         self.base_model = base_model
@@ -56,7 +56,7 @@ class PaintGPTEngine:
         t0 = time.perf_counter()
         try:
             torch.set_num_threads(self.cpu_threads)
-            print(f"[PaintGPT CPU] Loading merged UNet from {self.unet_dir} (threads={self.cpu_threads})...", flush=True)
+            print(f"[PureBrush CPU] Loading merged UNet from {self.unet_dir} (threads={self.cpu_threads})...", flush=True)
             unet = UNet2DConditionModel.from_pretrained(self.unet_dir, torch_dtype=torch.float32)
             tokenizer = _from_pretrained_local_first(CLIPTokenizer, self.base_model, subfolder="tokenizer")
             try:
@@ -80,10 +80,10 @@ class PaintGPTEngine:
             self.pipe = pipe
             self.load_time_s = round(time.perf_counter() - t0, 2)
             self.ready = True
-            print(f"[PaintGPT CPU] Ready in {self.load_time_s}s on CPU ({self.cpu_threads} threads).", flush=True)
+            print(f"[PureBrush CPU] Ready in {self.load_time_s}s on CPU ({self.cpu_threads} threads).", flush=True)
         except Exception as e:
             self.load_error = str(e)
-            print(f"[PaintGPT CPU] Load failed: {e}", flush=True)
+            print(f"[PureBrush CPU] Load failed: {e}", flush=True)
 
     def _pil_to_b64(self, pil_im: Image.Image) -> str:
         buf = io.BytesIO()
@@ -173,7 +173,7 @@ class PaintGPTEngine:
             return result
 
 
-def make_handler(engine: PaintGPTEngine, web_dir: Path, renderer_dir: Path):
+def make_handler(engine: PureBrushEngine, web_dir: Path, renderer_dir: Path):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             print(f"[HTTP] {self.address_string()} - {fmt % args}", flush=True)
@@ -257,18 +257,18 @@ def make_handler(engine: PaintGPTEngine, web_dir: Path, renderer_dir: Path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--unet-dir", default=str(REPO_ROOT / "models" / "paintgpt-unet"))
+    ap.add_argument("--unet-dir", default=str(REPO_ROOT / "models" / "purebrush-unet"))
     ap.add_argument("--base-model", default="Lykon/dreamshaper-8")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--cpu-threads", type=int, default=min(8, os.cpu_count() or 4))
     args = ap.parse_args()
 
-    engine = PaintGPTEngine(args.unet_dir, base_model=args.base_model, cpu_threads=args.cpu_threads)
+    engine = PureBrushEngine(args.unet_dir, base_model=args.base_model, cpu_threads=args.cpu_threads)
     threading.Thread(target=engine.load, daemon=True).start()
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine, REPO_ROOT / "web", REPO_ROOT / "renderer"))
-    print(f"[PaintGPT CPU GUI] Listening on http://{args.host}:{args.port}", flush=True)
+    print(f"[PureBrush CPU GUI] Listening on http://{args.host}:{args.port}", flush=True)
     server.serve_forever()
 
 

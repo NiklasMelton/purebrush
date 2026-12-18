@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PaintGPT — In-Browser Pure-Brushstroke Studio</title>
+  <title>PureBrush — In-Browser Pure-Brushstroke Studio</title>
   <style>
     :root {
       --bg: #0f1117;
@@ -371,11 +371,11 @@
 <body>
   <header>
     <div class="brand">
-      <span>PaintGPT</span>
+      <span>PureBrush</span>
       <span class="badge">Pure Brushstrokes · 100% In-Browser</span>
     </div>
     <div class="header-right">
-      <a class="badge" href="https://github.com/NiklasMelton/paintgpt" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      <a class="badge" href="https://github.com/NiklasMelton/purebrush" target="_blank" rel="noopener">GitHub Repo ↗</a>
       <div class="badge" id="statusBadge">
         <span class="dot" id="statusDot"></span>
         <span id="statusText">Not loaded</span>
@@ -504,7 +504,7 @@
         <div class="art-box" id="paintBox">
           <span class="art-label">Native drawing.js Vector Painting</span>
           <div class="placeholder">
-            Click <b>Load Model &amp; Paint</b> to run PaintGPT's pure-brushstroke pipeline directly in your browser.
+            Click <b>Load Model &amp; Paint</b> to run PureBrush's pure-brushstroke pipeline directly in your browser.
           </div>
         </div>
       </div>
@@ -516,10 +516,10 @@
   <script type="module">
     import { drawingSvg, strokeSvg, layeredStrokes, paper } from "./drawing.js";
 
-    const DEFAULT_HF_MODELS = "https://huggingface.co/NiklasMelton/paintgpt-onnx/resolve/main";
+    const DEFAULT_HF_MODELS = "https://huggingface.co/NiklasMelton/purebrush-onnx/resolve/main";
     const isLocalHost = ["localhost", "127.0.0.1", "0.0.0.0"].includes(location.hostname);
     const params = new URLSearchParams(location.search);
-    const defaultModelBase = params.get("models") || (isLocalHost ? "../models/paintgpt-onnx" : DEFAULT_HF_MODELS);
+    const defaultModelBase = params.get("models") || (isLocalHost ? "../models/purebrush-onnx" : DEFAULT_HF_MODELS);
 
     const TIER_INFO = {
       small:  { name: "Small",  mb: "556 MB", desc: "Fastest download (Full Q4_0 weights, ~556 MB)." },
@@ -1119,7 +1119,7 @@
       if (!currentSvg) return;
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob([currentSvg], { type: "image/svg+xml" }));
-      a.download = "paintgpt.svg";
+      a.download = "purebrush.svg";
       a.click();
     });
 
@@ -1127,7 +1127,7 @@
       if (!currentResult) return;
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob([JSON.stringify(currentResult.doc, null, 2)], { type: "application/json" }));
-      a.download = "paintgpt_drawing.json";
+      a.download = "purebrush_drawing.json";
       a.click();
     });
   </script>

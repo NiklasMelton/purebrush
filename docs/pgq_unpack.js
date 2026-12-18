@@ -1,5 +1,5 @@
 /**
- * Fast PGQ1 (PaintGPT Quantized External Data) unpacker:
+ * Fast PGQ1 (Packed Group-Quantized External Data) unpacker:
  * Decompresses Mixed Q4_0-Linear / Per-Channel-INT8-Conv2d wire weights directly
  * into a standard IEEE-754 FP16 ONNX external-data Uint8Array (~0.4s for 860M params).
  */

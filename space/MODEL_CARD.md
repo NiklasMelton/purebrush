@@ -10,12 +10,12 @@ tags:
   - onnx
   - webgpu
   - vector-graphics
-  - paintgpt
+  - purebrush
 ---
 
-# PaintGPT ONNX Weights (`NiklasMelton/paintgpt-onnx`)
+# PureBrush ONNX Weights (`NiklasMelton/purebrush-onnx`)
 
-Quantized ONNX Stage-1 visual planner weights powering the 100% client-side WebGPU mode of **[PaintGPT](https://github.com/NiklasMelton/paintgpt)** ([Live Demo](https://niklasmelton.github.io/paintgpt/)).
+Quantized ONNX Stage-1 visual planner weights powering the 100% client-side WebGPU mode of **[PureBrush](https://github.com/NiklasMelton/purebrush)** ([Live Demo](https://niklasmelton.github.io/purebrush/)).
 
 ## Contents
 
@@ -26,7 +26,7 @@ Quantized ONNX Stage-1 visual planner weights powering the 100% client-side WebG
 
 ## License & Use Restrictions
 
-While the PaintGPT source code is licensed under the **MIT License**, these merged and quantized model weights remain governed by their upstream licenses:
+While the PureBrush source code is licensed under the **MIT License**, these merged and quantized model weights remain governed by their upstream licenses:
 
 1. **UNet & CLIP Text Encoder (`Lykon/dreamshaper-8` + `ByteDance/Hyper-SD` `Hyper-SD15-8steps-lora.safetensors`):** Licensed under the **[CreativeML Open RAIL-M](https://huggingface.co/spaces/CompVis/stable-diffusion-license)** and **[CreativeML Open RAIL++-M](https://huggingface.co/ByteDance/Hyper-SD/blob/main/LICENSE.md)** licenses.
    - Commercial and non-commercial use is permitted.

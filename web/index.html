@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PaintGPT — Local CPU Studio</title>
+  <title>PureBrush — Local CPU Studio</title>
   <style>
     :root {
       --bg: #0f1117;
@@ -288,7 +288,7 @@
 <body>
   <header>
     <div class="brand">
-      <span>PaintGPT</span>
+      <span>PureBrush</span>
       <span class="badge">Native drawing.js v1</span>
     </div>
     <div class="badge" id="statusBadge">
@@ -556,7 +556,7 @@
       if (!currentSvg) return;
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob([currentSvg], { type: "image/svg+xml" }));
-      a.download = "paintgpt.svg";
+      a.download = "purebrush.svg";
       a.click();
     });
 
@@ -564,7 +564,7 @@
       if (!currentResult) return;
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob([JSON.stringify(currentResult.doc, null, 2)], { type: "application/json" }));
-      a.download = "paintgpt_drawing.json";
+      a.download = "purebrush_drawing.json";
       a.click();
     });
 

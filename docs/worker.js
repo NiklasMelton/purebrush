@@ -1,5 +1,5 @@
 /**
- * PaintGPT Browser Inference Web Worker (Stage 1: ONNX Runtime Web WebGPU/WASM,
+ * PureBrush Browser Inference Web Worker (Stage 1: ONNX Runtime Web WebGPU/WASM,
  * Stage 2: Pure-Brushstroke Differentiable Vectorizer in pure JS).
  */
 import { ClipTokenizer } from "./clip_tokenizer.js";
@@ -8,7 +8,7 @@ import { vectorizeImageDiff } from "./diff_vectorizer.js";
 import { unpackPGQ } from "./pgq_unpack.js";
 
 const ORT_CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";
-const CACHE_NAME = "paintgpt-onnx-v6";
+const CACHE_NAME = "purebrush-onnx-v6";
 const IS_LOCAL = typeof location !== "undefined" && ["localhost", "127.0.0.1", "0.0.0.0"].includes(location.hostname);
 
 let ort = null;
@@ -151,7 +151,7 @@ async function createSession(modelBytes, preferWebGPU, label, externalData = nul
     return { sess, ep: preferWebGPU ? "webgpu" : "wasm" };
   } catch (err) {
     if (preferWebGPU) {
-      console.warn(`[PaintGPT] WebGPU failed for ${label}, falling back to WASM:`, err);
+      console.warn(`[PureBrush] WebGPU failed for ${label}, falling back to WASM:`, err);
       const sess = await ort.InferenceSession.create(modelBytes, {
         ...baseOpts,
         executionProviders: ["wasm"],
@@ -221,9 +221,9 @@ async function loadModels({ modelBaseUrl, tokenizerUrl, modelSize = "medium", fo
   vaeBytes = null;
   sessVae = rVae.sess;
 
-  let unetBytes = await fetchWithCacheAndProgress(`${base}/unet.onnx`, "PaintGPT UNet Graph", 4, 5);
+  let unetBytes = await fetchWithCacheAndProgress(`${base}/unet.onnx`, "PureBrush UNet Graph", 4, 5);
   let unetPgq = await fetchWithCacheAndProgress(`${base}/${tier.unetPgq}`, `UNet Weights (${tier.label})`, 5, 5);
-  post("status", { message: "Unpacking & initializing PaintGPT UNet..." });
+  post("status", { message: "Unpacking & initializing PureBrush UNet..." });
   let unetData = unpackPGQ(unetPgq);
   unetPgq = null;
   await new Promise((r) => setTimeout(r, 50));

@@ -1,5 +1,5 @@
 """
-PaintGPT Stage-2 Differentiable Pure-Brushstroke Vectorizer (0 Neural Params, CUDA / Apple MPS / CPU).
+PureBrush Stage-2 Differentiable Pure-Brushstroke Vectorizer (0 Neural Params, CUDA / Apple MPS / CPU).
 
 Paints purely with 4 coarse-to-fine differentiable Catmull-Rom brushstroke stages matching
 renderer/drawing.js (version: 1) semantics (zero jagged k-means polygon slabs!):
@@ -22,8 +22,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from paintgpt.diff_raster_cpu import is_available as _cpu_raster_available, render_strokes_diff_cpu
-from paintgpt.plan_vectorizer import (
+from purebrush.diff_raster_cpu import is_available as _cpu_raster_available, render_strokes_diff_cpu
+from purebrush.plan_vectorizer import (
     compute_focal_weight,
     compute_pseudo_depth,
     fit_layer0_background,

@@ -1,14 +1,14 @@
-"""Upload Local WebGPU weights (NiklasMelton/paintgpt-onnx) and optionally deploy the HF Cloud Space (--with-space, requires HF PRO)."""
+"""Upload Local WebGPU weights (NiklasMelton/purebrush-onnx) and optionally deploy the HF Cloud Space (--with-space, requires HF PRO)."""
 import argparse
 from pathlib import Path
 from huggingface_hub import HfApi
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SPACE_DIR = REPO_ROOT / "space"
-ONNX_DIR = REPO_ROOT / "models" / "paintgpt-onnx"
+ONNX_DIR = REPO_ROOT / "models" / "purebrush-onnx"
 
-SPACE_REPO = "NiklasMelton/paintgpt-server"
-MODEL_REPO = "NiklasMelton/paintgpt-onnx"
+SPACE_REPO = "NiklasMelton/purebrush-server"
+MODEL_REPO = "NiklasMelton/purebrush-onnx"
 
 MODEL_FILES = [
     "manifest.json",
@@ -66,9 +66,9 @@ def main():
                 path_in_repo=name,
                 repo_id=SPACE_REPO,
                 repo_type="space",
-                commit_message=f"Deploy {name} for PaintGPT Cloud Stage-1 server",
+                commit_message=f"Deploy {name} for PureBrush Cloud Stage-1 server",
             )
-        print("  Space live at: https://niklasmelton-paintgpt-server.hf.space", flush=True)
+        print("  Space live at: https://niklasmelton-purebrush-server.hf.space", flush=True)
 
     print("\nHugging Face upload complete!", flush=True)
 

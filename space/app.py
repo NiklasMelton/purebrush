@@ -1,5 +1,5 @@
 """
-PaintGPT Cloud Stage-1 Server (for Hugging Face Spaces — Free CPU Basic tier).
+PureBrush Cloud Stage-1 Server (for Hugging Face Spaces — Free CPU Basic tier).
 
 Serves Stage-1 visual planning (DreamShaper-8 + Hyper-SD 8-step LoRA @ 512x512 + TAESD)
 over a tiny CORS-enabled HTTP API so visitors on GitHub Pages can paint with 0 MB local
@@ -77,7 +77,7 @@ class CloudPlannerEngine:
             if self.device.type == "cpu":
                 torch.set_num_threads(self.cpu_threads)
             base_model = "Lykon/dreamshaper-8"
-            print(f"[PaintGPT Cloud] Loading Stage-1 on {self.device} (threads={self.cpu_threads})...", flush=True)
+            print(f"[PureBrush Cloud] Loading Stage-1 on {self.device} (threads={self.cpu_threads})...", flush=True)
 
             if self.unet_dir and os.path.isdir(self.unet_dir):
                 unet = UNet2DConditionModel.from_pretrained(self.unet_dir, torch_dtype=self.dtype)
@@ -87,7 +87,7 @@ class CloudPlannerEngine:
                 )
                 lora_path = hf_hub_download("ByteDance/Hyper-SD", "Hyper-SD15-8steps-lora.safetensors")
                 n = merge_kohya_lora_into_unet(unet, lora_path, scale=1.0)
-                print(f"[PaintGPT Cloud] Merged Hyper-SD 8-step LoRA ({n} layers).", flush=True)
+                print(f"[PureBrush Cloud] Merged Hyper-SD 8-step LoRA ({n} layers).", flush=True)
                 unet = unet.to(dtype=self.dtype)
 
             tokenizer = _from_pretrained_local_first(CLIPTokenizer, base_model, subfolder="tokenizer")
@@ -118,10 +118,10 @@ class CloudPlannerEngine:
             self.pipe = pipe.to(self.device)
             self.load_time_s = round(time.perf_counter() - t0, 2)
             self.ready = True
-            print(f"[PaintGPT Cloud] Ready in {self.load_time_s}s on {self.device}.", flush=True)
+            print(f"[PureBrush Cloud] Ready in {self.load_time_s}s on {self.device}.", flush=True)
         except Exception as e:
             self.load_error = str(e)
-            print(f"[PaintGPT Cloud] Load failed: {e}", flush=True)
+            print(f"[PureBrush Cloud] Load failed: {e}", flush=True)
 
     def generate_plan_png(self, prompt: str, steps: int = 8, cfg: float = 1.0, seed: int = 2026) -> tuple[bytes, float]:
         if not self.ready or self.pipe is None:
@@ -174,7 +174,7 @@ def make_handler(engine: CloudPlannerEngine):
             path = self.path.split("?", 1)[0]
             if path in ("/", "/health", "/api/status"):
                 self._send_json(200, {
-                    "service": "paintgpt-cloud-stage1",
+                    "service": "purebrush-cloud-stage1",
                     "ready": engine.ready,
                     "error": engine.load_error,
                     "load_time_s": engine.load_time_s,
@@ -220,14 +220,14 @@ def make_handler(engine: CloudPlannerEngine):
 def main():
     port = int(os.environ.get("PORT", "7860"))
     host = os.environ.get("HOST", "0.0.0.0")
-    unet_dir = os.environ.get("PAINTGPT_UNET_DIR", "")
+    unet_dir = os.environ.get("PUREBRUSH_UNET_DIR", "")
     cpu_threads = int(os.environ.get("CPU_THREADS", "0"))
 
     engine = CloudPlannerEngine(unet_dir=unet_dir, cpu_threads=cpu_threads)
     threading.Thread(target=engine.load, daemon=True).start()
 
     server = ThreadingHTTPServer((host, port), make_handler(engine))
-    print(f"[PaintGPT Cloud] Listening on http://{host}:{port}", flush=True)
+    print(f"[PureBrush Cloud] Listening on http://{host}:{port}", flush=True)
     server.serve_forever()
 
 

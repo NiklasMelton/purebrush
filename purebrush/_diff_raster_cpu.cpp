@@ -1,5 +1,5 @@
 // Tile-parallel exact differentiable brushstroke rasterizer (CPU, C++17).
-// Matches paintgpt/diff_vectorizer.py::_render_strokes_diff mathematically
+// Matches purebrush/diff_vectorizer.py::_render_strokes_diff mathematically
 // in both forward and backward passes, using exact bounding-box culling +
 // 16x16 tile parallelism across std::thread workers.
 #include <algorithm>
