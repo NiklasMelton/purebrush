@@ -35,6 +35,16 @@ def main():
     # 1. Upload 816 MB Mixed PGQ weights for Local WebGPU mode (100% free on HF Hub)
     print(f"\nUploading 816 MB Mixed PGQ weights -> https://huggingface.co/{MODEL_REPO}", flush=True)
     api.create_repo(repo_id=MODEL_REPO, repo_type="model", exist_ok=True)
+    model_card = SPACE_DIR / "MODEL_CARD.md"
+    if model_card.exists():
+        print("  [0] Uploading README.md (model card & Open RAIL-M / MIT license notices)...", flush=True)
+        api.upload_file(
+            path_or_fileobj=str(model_card),
+            path_in_repo="README.md",
+            repo_id=MODEL_REPO,
+            repo_type="model",
+            commit_message="Add model card and upstream Open RAIL-M / RAIL++-M / MIT license notices",
+        )
     for idx, name in enumerate(MODEL_FILES, 1):
         p = ONNX_DIR / name
         print(f"  [{idx}/{len(MODEL_FILES)}] Uploading {name} ({p.stat().st_size / 1e6:.2f} MB)...", flush=True)

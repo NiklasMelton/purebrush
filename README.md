@@ -108,3 +108,25 @@ torchrun --nproc_per_node=1 paintgpt/train_lora.py \
   --svg2drawing renderer/svg2drawing.mjs \
   --out-dir checkpoints/paintgpt-lora
 ```
+
+## License
+
+### Source Code — MIT License
+
+All source code in this repository (Python CLI/studio, C++17 differentiable rasterizer, browser WebGPU/JS studio, Stage-2 pure-brushstroke differentiable vectorizer, and `drawing.js` renderer) is licensed under the **[MIT License](LICENSE)**.
+
+The Stage-2 **Image to Paint** brushstroke vectorizer has zero neural model weights and runs 100% under the MIT License.
+
+### Pretrained & Quantized Model Weights — Separate Upstream Licenses
+
+The optional Stage-1 visual planner weights (downloaded from Hugging Face Hub or hosted as quantized ONNX files at `NiklasMelton/paintgpt-onnx`) are governed by their respective upstream model licenses rather than the MIT code license:
+
+| Component | Upstream Source | License |
+|---|---|---|
+| Stage-1 SD 1.5 UNet base, CLIP text encoder & tokenizer | [`Lykon/dreamshaper-8`](https://huggingface.co/Lykon/dreamshaper-8) | **CreativeML Open RAIL-M** (commercial & non-commercial use permitted; subject to responsible-AI use restrictions) |
+| Stage-1 8-step distillation LoRA (`Hyper-SD15-8steps-lora.safetensors`) | [`ByteDance/Hyper-SD`](https://huggingface.co/ByteDance/Hyper-SD) | **CreativeML Open RAIL++-M** *(SD 1.5 LoRA weights only; non-commercial FLUX weights are not used)* |
+| Tiny AutoEncoder decoder (`TAESD`) | [`madebyollin/taesd`](https://huggingface.co/madebyollin/taesd) | **MIT License** |
+| Optional LoRA training base (`paintgpt/train_lora.py`) | [`nota-ai/bk-sdm-tiny`](https://huggingface.co/nota-ai/bk-sdm-tiny) | **CreativeML Open RAIL-M** |
+
+Redistributions of the merged/quantized Stage-1 weights (`models/paintgpt-unet` or `NiklasMelton/paintgpt-onnx`) must preserve the upstream **CreativeML Open RAIL-M / RAIL++-M** use-based restrictions and attribution notices.
+

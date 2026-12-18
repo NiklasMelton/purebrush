@@ -1,4 +1,4 @@
-// The drawing document is independent of the DOM, the village, and model inference.
+// The drawing document is independent of the DOM and model inference.
 // The first eight entries are the original palette and keep their exact values.
 export const colors = Object.freeze({
   ink: '#26342e', green: '#39975b', blue: '#397aca', yellow: '#f4c74c',
