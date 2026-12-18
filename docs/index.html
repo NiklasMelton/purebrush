@@ -311,6 +311,61 @@
     }
     .hist-item:hover { border-color: var(--accent); }
     .hist-item svg { width: 100%; height: 100%; display: block; }
+    .mode-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 4px;
+      margin-bottom: 16px;
+    }
+    .mode-tab {
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      border-radius: 7px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .mode-tab:hover { color: var(--text); }
+    .mode-tab.active {
+      background: var(--accent);
+      color: #fff;
+    }
+    .dropzone {
+      border: 2px dashed var(--border);
+      border-radius: 12px;
+      background: var(--panel-2);
+      padding: 18px 14px;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+      margin-bottom: 14px;
+    }
+    .dropzone:hover, .dropzone.dragover {
+      border-color: var(--accent);
+      background: #23283a;
+    }
+    .dropzone-preview {
+      width: 148px;
+      height: 148px;
+      object-fit: cover;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      margin: 0 auto 8px;
+      display: none;
+    }
+    .dropzone-hint {
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+    .dropzone-hint b { color: var(--text); }
   </style>
 </head>
 <body>
@@ -330,27 +385,46 @@
 
   <main>
     <section class="card">
-      <label for="prompt">Painting Prompt</label>
-      <textarea id="prompt" placeholder="Describe a painting scene...">A gleaming copper teapot beside two fresh lemons on a linen cloth</textarea>
-
-      <div class="chips" id="chips">
-        <button class="chip" data-p="A gleaming copper teapot beside two fresh lemons on a linen cloth">Copper Teapot</button>
-        <button class="chip" data-p="A small red-breasted robin perched on a snowy branch against a pastel winter sky">Snowy Robin</button>
-        <button class="chip" data-p="A snowy white owl perched in a quiet snowy birch forest">Snowy Owl</button>
-        <button class="chip" data-p="A red fox sitting in a quiet snowy birch forest">Red Fox</button>
-        <button class="chip" data-p="A stone cottage with a bright blue roof beside a garden path">Blue Cottage</button>
-        <button class="chip" data-p="A glass pitcher holding purple tulips on a dark wooden table">Purple Tulips</button>
-        <button class="chip" data-p="An arched stone bridge over a misty river with a glowing warm lantern">Lantern Bridge</button>
-        <button class="chip" data-p="Wooden fishing boats moored in a dark starry night harbor">Night Harbor</button>
+      <div class="mode-tabs" role="tablist">
+        <button class="mode-tab active" id="tabText" role="tab" aria-selected="true">Text to Paint</button>
+        <button class="mode-tab" id="tabImage" role="tab" aria-selected="false">Image to Paint · 0 MB</button>
       </div>
 
-      <label for="modelSize">Model Size (WebGPU)</label>
-      <div style="margin-bottom: 14px;">
-        <select id="modelSize">
-          <option value="small">Small (~556 MB · fastest download)</option>
-          <option value="medium" selected>Medium (~816 MB · balanced quality — Recommended)</option>
-          <option value="large">Large (~988 MB · maximum fidelity)</option>
-        </select>
+      <div id="textPanel">
+        <label for="prompt">Painting Prompt</label>
+        <textarea id="prompt" placeholder="Describe a painting scene...">A gleaming copper teapot beside two fresh lemons on a linen cloth</textarea>
+
+        <div class="chips" id="chips">
+          <button class="chip" data-p="A gleaming copper teapot beside two fresh lemons on a linen cloth">Copper Teapot</button>
+          <button class="chip" data-p="A small red-breasted robin perched on a snowy branch against a pastel winter sky">Snowy Robin</button>
+          <button class="chip" data-p="A snowy white owl perched in a quiet snowy birch forest">Snowy Owl</button>
+          <button class="chip" data-p="A red fox sitting in a quiet snowy birch forest">Red Fox</button>
+          <button class="chip" data-p="A stone cottage with a bright blue roof beside a garden path">Blue Cottage</button>
+          <button class="chip" data-p="A glass pitcher holding purple tulips on a dark wooden table">Purple Tulips</button>
+          <button class="chip" data-p="An arched stone bridge over a misty river with a glowing warm lantern">Lantern Bridge</button>
+          <button class="chip" data-p="Wooden fishing boats moored in a dark starry night harbor">Night Harbor</button>
+        </div>
+
+        <label for="modelSize">Model Size (WebGPU)</label>
+        <div style="margin-bottom: 14px;">
+          <select id="modelSize">
+            <option value="small">Small (~556 MB · fastest download)</option>
+            <option value="medium" selected>Medium (~816 MB · balanced quality — Recommended)</option>
+            <option value="large">Large (~988 MB · maximum fidelity)</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="imagePanel" style="display:none;">
+        <label>Upload Reference Photo (0 MB Download)</label>
+        <div class="dropzone" id="dropzone">
+          <img id="uploadPreview" class="dropzone-preview" alt="Uploaded preview" />
+          <div class="dropzone-hint" id="dropzoneHint">
+            <b>Click to choose</b> or drag &amp; drop any photo<br />
+            <span style="font-size:11px;">Center-cropped to square · 100% private in-browser</span>
+          </div>
+          <input id="imageInput" type="file" accept="image/*" style="display:none;" />
+        </div>
       </div>
 
       <label for="detail">Brushwork Detail</label>
@@ -362,7 +436,7 @@
         </select>
       </div>
 
-      <div class="row-3">
+      <div class="row-3" id="samplingRow">
         <div>
           <label for="steps">Steps</label>
           <input id="steps" type="number" min="4" max="20" value="8" />
@@ -394,7 +468,7 @@
         Runs 100% locally in your browser via WebGPU. Select a model size above to load.
       </div>
 
-      <details class="model-cfg">
+      <details class="model-cfg" id="modelCfgDetails">
         <summary>Model Weights Source</summary>
         <div style="margin-top:8px;">
           <label for="modelBaseUrl" style="margin-bottom:4px;">ONNX Weights URL</label>
@@ -453,6 +527,17 @@
       large:  { name: "Large",  mb: "988 MB", desc: "Maximum fidelity (Full INT8 weights, ~988 MB)." },
     };
 
+    const tabText = document.getElementById("tabText");
+    const tabImage = document.getElementById("tabImage");
+    const textPanel = document.getElementById("textPanel");
+    const imagePanel = document.getElementById("imagePanel");
+    const samplingRow = document.getElementById("samplingRow");
+    const modelCfgDetails = document.getElementById("modelCfgDetails");
+    const dropzone = document.getElementById("dropzone");
+    const imageInput = document.getElementById("imageInput");
+    const uploadPreview = document.getElementById("uploadPreview");
+    const dropzoneHint = document.getElementById("dropzoneHint");
+
     const promptEl = document.getElementById("prompt");
     const modelSizeEl = document.getElementById("modelSize");
     const detailEl = document.getElementById("detail");
@@ -484,6 +569,10 @@
 
     const worker = new Worker("./worker.js", { type: "module" });
 
+    let activeTab = params.get("tab") === "image" ? "image" : "text";
+    let uploadedFile = null;
+    let uploadedName = "";
+    let uploadedPreviewUrl = null;
     let modelReady = false;
     let loadedTier = null;
     let localDeviceLabel = "WebGPU";
@@ -493,8 +582,18 @@
 
     function syncSizeUI() {
       if (generating || loading) return;
-      const tier = TIER_INFO[modelSizeEl.value] || TIER_INFO.medium;
       statusLine.classList.remove("err");
+      if (activeTab === "image") {
+        statusDot.classList.add("ready");
+        statusText.textContent = "Ready · Instant (0 MB)";
+        genBtn.textContent = uploadedFile ? "Paint Uploaded Image (0 MB)" : "Choose Image to Paint";
+        genBtn.disabled = false;
+        statusLine.textContent = uploadedFile
+          ? `Ready to paint "${uploadedName}" in pure brushstrokes (0 MB download, pure JS).`
+          : "Upload any photo to convert it into pure brushstrokes instantly — 0 MB model download.";
+        return;
+      }
+      const tier = TIER_INFO[modelSizeEl.value] || TIER_INFO.medium;
       if (modelReady && loadedTier === modelSizeEl.value) {
         statusDot.classList.add("ready");
         statusText.textContent = `Ready · ${tier.name} · ${localDeviceLabel}`;
@@ -508,8 +607,54 @@
       }
       genBtn.disabled = false;
     }
+
+    function setActiveTab(tab) {
+      if (generating || loading) return;
+      activeTab = tab === "image" ? "image" : "text";
+      const isImg = activeTab === "image";
+      tabText.classList.toggle("active", !isImg);
+      tabImage.classList.toggle("active", isImg);
+      tabText.setAttribute("aria-selected", String(!isImg));
+      tabImage.setAttribute("aria-selected", String(isImg));
+      textPanel.style.display = isImg ? "none" : "block";
+      imagePanel.style.display = isImg ? "block" : "none";
+      samplingRow.style.display = isImg ? "none" : "grid";
+      randBtn.style.display = isImg ? "none" : "inline-block";
+      modelCfgDetails.style.display = isImg ? "none" : "block";
+      syncSizeUI();
+    }
+
+    function handleImageFile(file) {
+      if (!file || !file.type.startsWith("image/")) return;
+      uploadedFile = file;
+      uploadedName = file.name || "uploaded photo";
+      if (uploadedPreviewUrl) URL.revokeObjectURL(uploadedPreviewUrl);
+      uploadedPreviewUrl = URL.createObjectURL(file);
+      uploadPreview.src = uploadedPreviewUrl;
+      uploadPreview.style.display = "block";
+      dropzoneHint.innerHTML = `<b>${uploadedName}</b><br /><span style="font-size:11px;">Click or drop another image to replace</span>`;
+      syncSizeUI();
+    }
+
+    tabText.addEventListener("click", () => setActiveTab("text"));
+    tabImage.addEventListener("click", () => setActiveTab("image"));
+    dropzone.addEventListener("click", () => imageInput.click());
+    imageInput.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files[0]) handleImageFile(e.target.files[0]);
+    });
+    dropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dropzone.classList.add("dragover");
+    });
+    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("dragover");
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) handleImageFile(e.dataTransfer.files[0]);
+    });
+
     modelSizeEl.addEventListener("change", syncSizeUI);
-    syncSizeUI();
+    setActiveTab(activeTab);
     let currentResult = null;
     let currentSvg = "";
     let strokeQueue = [];
@@ -757,6 +902,81 @@
       }
     }
 
+    async function decodeImageFileToSquareRgbFloat(file, size = 512) {
+      const bitmap = await createImageBitmap(file);
+      const side = Math.min(bitmap.width, bitmap.height);
+      const sx = Math.floor((bitmap.width - side) / 2);
+      const sy = Math.floor((bitmap.height - side) / 2);
+      const canvas = document.createElement("canvas");
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(bitmap, sx, sy, side, side, 0, 0, size, size);
+      bitmap.close();
+      const rgba = ctx.getImageData(0, 0, size, size).data;
+      const hw = size * size;
+      const rgbFloat = new Float32Array(hw * 3);
+      for (let i = 0; i < hw; i++) {
+        rgbFloat[i * 3] = rgba[i * 4] / 255.0;
+        rgbFloat[i * 3 + 1] = rgba[i * 4 + 1] / 255.0;
+        rgbFloat[i * 3 + 2] = rgba[i * 4 + 2] / 255.0;
+      }
+      return { rgbFloat, H: size, W: size };
+    }
+
+    async function startImagePaint() {
+      if (!uploadedFile) {
+        imageInput.click();
+        return;
+      }
+      if (generating) return;
+      generating = true;
+      stopPaintingLoop();
+      paintedCount = 0;
+      liveCount = 0;
+      genBtn.disabled = true;
+      replayBtn.disabled = true;
+      dlSvgBtn.disabled = true;
+      dlJsonBtn.disabled = true;
+      statusLine.classList.remove("err");
+      metricsEl.innerHTML = "";
+      initLiveSvgCanvas();
+
+      tStart = performance.now();
+      curPhase = "Stage 2: Painting pure brushstrokes 1-by-1...";
+      if (genTimer) clearInterval(genTimer);
+      genTimer = setInterval(() => {
+        const elapsed = ((performance.now() - tStart) / 1000).toFixed(1);
+        statusLine.textContent = `${curPhase} (${elapsed}s elapsed)`;
+      }, 200);
+
+      try {
+        const { rgbFloat, H, W } = await decodeImageFileToSquareRgbFloat(uploadedFile, 512);
+        worker.postMessage(
+          {
+            type: "vectorize_plan",
+            rgbFloat,
+            H,
+            W,
+            detail: detailEl.value,
+            stage1_s: 0,
+            deviceLabel: "Browser JS (0 MB)",
+            seed: 42,
+            steps: 0,
+            cfg: 0,
+          },
+          [rgbFloat.buffer]
+        );
+      } catch (err) {
+        if (genTimer) { clearInterval(genTimer); genTimer = null; }
+        stopPaintingLoop();
+        generating = false;
+        genBtn.disabled = false;
+        statusLine.textContent = `Error reading image: ${err?.message || err}`;
+        statusLine.classList.add("err");
+      }
+    }
+
     function startGenerate() {
       const prompt = promptEl.value.trim();
       if (!prompt || generating) return;
@@ -841,7 +1061,7 @@
         generating = false;
         genBtn.disabled = false;
         showResult(res);
-        addToHistory(promptEl.value.trim(), res);
+        addToHistory(activeTab === "image" ? `Photo: ${uploadedName}` : promptEl.value.trim(), res);
         statusLine.textContent = `Done in ${res.timings.total_s}s (${res.stats.n_strokes} native brushstrokes).`;
       } else if (msg.type === "error") {
         if (genTimer) { clearInterval(genTimer); genTimer = null; }
@@ -859,7 +1079,9 @@
     };
 
     genBtn.addEventListener("click", () => {
-      if (!modelReady || loadedTier !== modelSizeEl.value) {
+      if (activeTab === "image") {
+        startImagePaint();
+      } else if (!modelReady || loadedTier !== modelSizeEl.value) {
         pendingGenerate = true;
         startLoad();
       } else {
