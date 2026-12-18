@@ -32,6 +32,18 @@ from paintgpt.plan_vectorizer import (
 )
 
 DISCRETE_WEIGHTS = [1.0, 3.0, 7.0, 20.0]
+SOFT_MAX = {"broad": 0.90, "mid": 0.65, "fine": 0.45, "micro": 0.0}
+
+
+def _clamp_chroma_tensor(cols: torch.Tensor, chroma_cap: float) -> torch.Tensor:
+    if chroma_cap >= 0.20:
+        return cols
+    c_max = cols.max(dim=-1, keepdim=True).values
+    c_min = cols.min(dim=-1, keepdim=True).values
+    chroma = (c_max - c_min).clamp_min(1e-6)
+    luma = cols.mean(dim=-1, keepdim=True)
+    scale = (chroma_cap / chroma).clamp(max=1.0)
+    return (luma + (cols - luma) * scale).clamp(0.0, 1.0)
 
 
 @dataclass
@@ -115,9 +127,14 @@ def _render_strokes_diff(
     if use_pressure:
         r_eff = radii.unsqueeze(1).expand(N, S)
     else:
-        edge = torch.minimum(t, 1.0 - t)
-        taper = 0.3 + 0.7 * (edge / 0.25).clamp(0.0, 1.0)
-        r_eff = radii.unsqueeze(1) * taper
+        seg_lens = torch.linalg.norm(pts[:, 1:] - pts[:, :-1], dim=-1)
+        dists = torch.cat([torch.zeros(N, 1, device=pts.device, dtype=pts.dtype), torch.cumsum(seg_lens, dim=-1)], dim=-1)
+        total_len = dists[:, -1:].clamp_min(1e-4)
+        edge_len = torch.minimum(dists, total_len - dists)
+        denom = torch.minimum(torch.full_like(total_len, 8.0), total_len / 3.0).clamp_min(1e-4)
+        taper = 0.3 + 0.7 * (edge_len / denom).clamp(0.0, 1.0)
+        # Match drawing.js: radius(1 * taper) = (weight / 2) * (0.2 + 0.8 * taper)
+        r_eff = radii.unsqueeze(1) * (0.2 + 0.8 * taper)
     r_seg = 0.5 * (r_eff[:, :-1] + r_eff[:, 1:])
 
     a = pts[:, :-1, :]
@@ -136,19 +153,21 @@ def _render_strokes_diff(
         ac = a[s0:s1].unsqueeze(1)
         abc = ab[s0:s1].unsqueeze(1)
         ab2c = ab2[s0:s1].unsqueeze(1)
-        rc = r_seg[s0:s1].unsqueeze(1)
+        rc = r_seg[s0:s1].unsqueeze(1).clamp_min(0.14)
         gf = grid_flat.unsqueeze(0).unsqueeze(2)
 
         proj = (((gf - ac) * abc).sum(-1) / ab2c).clamp(0.0, 1.0).unsqueeze(-1)
         dist = torch.linalg.norm(gf - (ac + proj * abc), dim=-1)
+        min_rn = (dist / rc).min(dim=-1).values
 
-        soft_c = softness[s0:s1].view(-1, 1, 1)
-        spread = 1.0 + 1.15 * soft_c
-        min_nd = (dist / (rc * spread).clamp_min(0.14)).min(dim=-1).values
-
-        sharp = 12.0 * (1.0 - 0.85 * softness[s0:s1]).view(-1, 1)
-        cov = torch.sigmoid(sharp * (1.0 - min_nd))
-        center_op = (1.0 - 0.45 * softness[s0:s1]).view(-1, 1)
+        soft_c = softness[s0:s1].view(-1, 1)
+        # Smooth sigmoid matched to drawing.js 16-layer spray cumulative alpha:
+        # 50% contour at r_norm = 1 - 0.11*s, width = sqrt(0.16^2 + (1.2*s)^2), center_op = 1 - 0.55*s.
+        r0 = 1.0 - 0.11 * soft_c
+        hw = torch.sqrt(0.16 * 0.16 + (1.2 * soft_c).pow(2))
+        sharp = 2.6 / hw
+        cov = torch.sigmoid(sharp * (r0 - min_rn))
+        center_op = 1.0 - 0.55 * soft_c
         a_maps = alphas[s0:s1].view(-1, 1) * center_op * cov
 
         for k in range(s1 - s0):
@@ -256,6 +275,7 @@ def _optimize_stage(
     device: torch.device,
     seed: int,
     weight_map_np: Optional[np.ndarray],
+    chroma_cap: float = 1.0,
 ) -> Tuple[List[dict], np.ndarray]:
     if n_strokes <= 0 or steps <= 0:
         return [], base_np
@@ -267,11 +287,23 @@ def _optimize_stage(
     w_table = torch.tensor(DISCRETE_WEIGHTS, dtype=torch.float32, device=device) * 0.5
 
     c0, col0, wl0, s0, a0, p0 = _init_stage_strokes(target_np, base_np, n_strokes, stage_name, device, seed, weight_map_np)
+    s_cap = SOFT_MAX[stage_name]
     ctrl = torch.nn.Parameter(c0)
     col_logit = torch.nn.Parameter(torch.logit(col0.clamp(0.03, 0.97)))
     w_logit = torch.nn.Parameter(wl0)
     alpha_logit = torch.nn.Parameter(torch.logit(a0.clamp(0.05, 0.97)))
-    soft_logit = torch.nn.Parameter(torch.logit(s0.clamp(0.03, 0.97))) if stage_name in ("broad", "mid", "fine") else None
+    if s_cap > 0.0:
+        if stage_name == "fine":
+            n_edge = int(0.65 * n_strokes)
+            s_target = torch.empty_like(s0)
+            s_target[:n_edge] = 0.04
+            s_target[n_edge:] = 0.20
+            s_init = (s_target / s_cap).clamp(0.04, 0.95)
+        else:
+            s_init = (s0 / s_cap).clamp(0.05, 0.95)
+        soft_logit = torch.nn.Parameter(torch.logit(s_init))
+    else:
+        soft_logit = None
     press_logit = torch.nn.Parameter(torch.logit(p0.clamp(0.10, 0.95))) if stage_name == "micro" else None
 
     lr_c = {"broad": 1.2, "mid": 0.90, "fine": 0.65, "micro": 0.40}[stage_name]
@@ -291,6 +323,8 @@ def _optimize_stage(
     tgx1, tgy1 = _sobel_grads(target_t)
     t_half = F.avg_pool2d(target_t.permute(2, 0, 1).unsqueeze(0), 2).squeeze(0).permute(1, 2, 0)
     tgx2, tgy2 = _sobel_grads(t_half)
+    edge_mag_t = torch.sqrt(tgx1.pow(2) + tgy1.pow(2)).mean(dim=1).squeeze(0)
+    edge_mag_t = edge_mag_t / edge_mag_t.max().clamp_min(1e-4)
 
     w_masks = {
         "broad": [-1e4, -1e4, 0.0, 0.0],
@@ -305,7 +339,7 @@ def _optimize_stage(
     for _ in range(steps):
         opt.zero_grad(set_to_none=True)
         c_pts = ctrl.clamp(0.5, 99.5)
-        cols = torch.sigmoid(col_logit)
+        cols = _clamp_chroma_tensor(torch.sigmoid(col_logit), chroma_cap)
         if stage_name == "micro":
             p_val = 0.08 + 0.85 * torch.sigmoid(press_logit)
             rads = 0.5 * (0.2 + 0.8 * p_val)
@@ -313,7 +347,7 @@ def _optimize_stage(
             probs = F.softmax(w_logit + w_mask, dim=-1)
             hard = F.one_hot(probs.argmax(dim=-1), num_classes=4).float()
             rads = ((hard - probs.detach() + probs) * w_table).sum(dim=-1)
-        softs = torch.sigmoid(soft_logit) if soft_logit is not None else soft_zeros
+        softs = (s_cap * torch.sigmoid(soft_logit)) if soft_logit is not None else soft_zeros
         alps = torch.sigmoid(alpha_logit)
 
         pred = _render_strokes_diff(
@@ -326,25 +360,38 @@ def _optimize_stage(
         loss_coarse = (p_pool - t_pool).abs().mean()
         d2 = (c_pts[:, 2:] - 2.0 * c_pts[:, 1:-1] + c_pts[:, :-2]).pow(2).mean()
 
+        # Anti-foldback penalty: suppress >90 deg segment reversals that cause drawing.js polygon kinks
+        v = c_pts[:, 1:] - c_pts[:, :-1]
+        vn = v / v.norm(dim=-1, keepdim=True).clamp_min(1e-3)
+        cos01 = (vn[:, 0] * vn[:, 1]).sum(dim=-1)
+        cos12 = (vn[:, 1] * vn[:, 2]).sum(dim=-1)
+        loss_fold = F.relu(-cos01).pow(2).mean() + F.relu(-cos12).pow(2).mean()
+
         if stage_name in ("fine", "micro"):
             pgx1, pgy1 = _sobel_grads(pred)
             p_half = F.avg_pool2d(pred.permute(2, 0, 1).unsqueeze(0), 2).squeeze(0).permute(1, 2, 0)
             pgx2, pgy2 = _sobel_grads(p_half)
             le1 = ((pgx1 - tgx1).abs().mean() + (pgy1 - tgy1).abs().mean()) * 0.25
             le2 = ((pgx2 - tgx2).abs().mean() + (pgy2 - tgy2).abs().mean()) * 0.25
-            ew = 0.60 if stage_name == "micro" else 0.40
-            loss = loss_fine + 0.12 * loss_coarse + ew * (0.65 * le1 + 0.35 * le2) + 1e-4 * d2
+            ew = 0.60 if stage_name == "micro" else 0.45
+            loss = loss_fine + 0.12 * loss_coarse + ew * (0.65 * le1 + 0.35 * le2) + 1e-4 * d2 + 0.006 * loss_fold
+            if stage_name == "fine":
+                # Keep edge-aligned fine strokes crisp while allowing smooth shading strokes to stay soft
+                mid_xy = c_pts.mean(dim=1).detach()
+                ix = (mid_xy[:, 0] * (W - 1) / 99.5).long().clamp(0, W - 1)
+                iy = (mid_xy[:, 1] * (H - 1) / 99.5).long().clamp(0, H - 1)
+                loss = loss + 0.025 * (softs * edge_mag_t[iy, ix]).mean()
         else:
-            loss = loss_fine + 0.25 * loss_coarse + 1e-4 * d2
+            loss = loss_fine + 0.25 * loss_coarse + 1e-4 * d2 + 0.008 * loss_fold
         loss.backward()
         opt.step()
 
     strokes = []
     with torch.no_grad():
         c_pts = ctrl.clamp(0.5, 99.5)
-        cols = torch.sigmoid(col_logit)
+        cols = _clamp_chroma_tensor(torch.sigmoid(col_logit), chroma_cap)
         alps = torch.sigmoid(alpha_logit)
-        softs = torch.sigmoid(soft_logit) if soft_logit is not None else soft_zeros
+        softs = (s_cap * torch.sigmoid(soft_logit)) if soft_logit is not None else soft_zeros
         if stage_name == "micro":
             p_val = 0.08 + 0.85 * torch.sigmoid(press_logit)
             rads = 0.5 * (0.2 + 0.8 * p_val)
@@ -410,6 +457,9 @@ def vectorize_image_diff(
     target_192 = cv2.resize(src_np, (192, 192), interpolation=cv2.INTER_AREA)
     target_256 = cv2.resize(src_np, (256, 256), interpolation=cv2.INTER_AREA)
 
+    tgt_chroma = target_256.max(axis=-1) - target_256.min(axis=-1)
+    chroma_cap = float(np.percentile(tgt_chroma, 99.5)) * 1.10
+
     depth_128 = compute_pseudo_depth(target_128)
     focal_128 = compute_focal_weight(target_128, boost=max(0.0, cfg.focal_boost - 0.4))
     focal_192 = compute_focal_weight(target_192, boost=cfg.focal_boost + 0.2)
@@ -420,7 +470,7 @@ def vectorize_image_diff(
     cur_128 = np.broadcast_to(bg_col[None, None, :], (128, 128, 3)).copy()
     all_strokes: List[dict] = []
 
-    # Layer 0: Horizon gradient split
+    # Layer 0: Adaptive horizon/gradient base
     l0 = fit_layer0_background(target_128, depth_128)
     for f in l0:
         all_strokes.append(f)
@@ -431,7 +481,7 @@ def vectorize_image_diff(
     # Stage 1: Broad soft washes @ 128
     if on_progress is not None:
         on_progress("Stage 1/4: Optimizing broad soft washes...")
-    s1, cur_128 = _optimize_stage(target_128, cur_128, cfg.n_broad, cfg.broad_steps, "broad", 0, device, cfg.seed + 10, focal_128)
+    s1, cur_128 = _optimize_stage(target_128, cur_128, cfg.n_broad, cfg.broad_steps, "broad", 0, device, cfg.seed + 10, focal_128, chroma_cap)
     all_strokes.extend(s1)
     if on_strokes is not None and s1:
         on_strokes(s1, "Stage 1/4: Broad soft washes")
@@ -439,7 +489,7 @@ def vectorize_image_diff(
     # Stage 2: Mid soft-blended brushwork @ 128
     if on_progress is not None:
         on_progress("Stage 2/4: Optimizing mid glazed brushwork...")
-    s2, cur_128 = _optimize_stage(target_128, cur_128, cfg.n_mid, cfg.mid_steps, "mid", 1, device, cfg.seed + 20, focal_128)
+    s2, cur_128 = _optimize_stage(target_128, cur_128, cfg.n_mid, cfg.mid_steps, "mid", 1, device, cfg.seed + 20, focal_128, chroma_cap)
     all_strokes.extend(s2)
     if on_strokes is not None and s2:
         on_strokes(s2, "Stage 2/4: Mid glazed brushwork")
@@ -448,7 +498,7 @@ def vectorize_image_diff(
     if on_progress is not None:
         on_progress("Stage 3/4: Optimizing fine feathered brushwork...")
     cur_192 = cv2.resize(cur_128, (192, 192), interpolation=cv2.INTER_LINEAR)
-    s3, cur_192 = _optimize_stage(target_192, cur_192, cfg.n_fine, cfg.fine_steps, "fine", 2, device, cfg.seed + 30, focal_192)
+    s3, cur_192 = _optimize_stage(target_192, cur_192, cfg.n_fine, cfg.fine_steps, "fine", 2, device, cfg.seed + 30, focal_192, chroma_cap)
     all_strokes.extend(s3)
     if on_strokes is not None and s3:
         on_strokes(s3, "Stage 3/4: Fine feathered brushwork")
@@ -457,7 +507,7 @@ def vectorize_image_diff(
     if on_progress is not None:
         on_progress("Stage 4/4: Optimizing micro focal liner...")
     cur_256 = cv2.resize(cur_192, (256, 256), interpolation=cv2.INTER_LINEAR)
-    s4, cur_256 = _optimize_stage(target_256, cur_256, cfg.n_micro, cfg.micro_steps, "micro", 2, device, cfg.seed + 40, focal_256)
+    s4, cur_256 = _optimize_stage(target_256, cur_256, cfg.n_micro, cfg.micro_steps, "micro", 2, device, cfg.seed + 40, focal_256, chroma_cap)
     all_strokes.extend(s4)
     if on_strokes is not None and s4:
         on_strokes(s4, "Stage 4/4: Micro focal liner")

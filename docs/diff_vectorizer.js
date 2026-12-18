@@ -9,6 +9,7 @@
  */
 
 const DISCRETE_WEIGHTS = [1.0, 3.0, 7.0, 20.0];
+const SOFT_MAX = { broad: 0.9, mid: 0.65, fine: 0.45, micro: 0.0 };
 const TILE_SZ = 16;
 
 // Deterministic Mulberry32 PRNG
@@ -373,7 +374,42 @@ function fitLayer0Background(rgb, depth, H, W) {
     }
     fills.push(f);
   }
-  return fills;
+
+  // Portrait-safe check: only keep a sharp 2-rect horizon split if it clearly beats
+  // a single smooth vertical gradient in 2D L1 error (avoids cutting across portraits).
+  const canvasSplit = new Float32Array(H * W * 3);
+  for (const f of fills) rasterizeHorizonFillInplace(canvasSplit, H, W, f);
+  let errSplit = 0;
+  for (let i = 0; i < rgb.length; i++) errSplit += Math.abs(rgb[i] - canvasSplit[i]);
+
+  const bw = Math.max(4, Math.floor(H / 8));
+  const medBand = (yStart, yEnd) => {
+    const rs = [], gs = [], bs = [];
+    for (let y = yStart; y < yEnd; y++) {
+      for (let x = 0; x < W; x++) {
+        const o = (y * W + x) * 3;
+        rs.push(rgb[o]); gs.push(rgb[o + 1]); bs.push(rgb[o + 2]);
+      }
+    }
+    return [medianOf(rs), medianOf(gs), medianOf(bs)];
+  };
+  const sTop = medBand(0, bw);
+  const sBot = medBand(H - bw, H);
+  const fSingle = {
+    brush: "fill",
+    color: rgbToHex(sTop[0], sTop[1], sTop[2]),
+    points: [[0, 0], [100, 0], [100, 100], [0, 100]],
+    layer: 0,
+  };
+  if (Math.hypot(sTop[0] - sBot[0], sTop[1] - sBot[1], sTop[2] - sBot[2]) > 0.035) {
+    fSingle.gradient = { to: rgbToHex(sBot[0], sBot[1], sBot[2]), dir: "down" };
+  }
+  const canvasSingle = new Float32Array(H * W * 3);
+  rasterizeHorizonFillInplace(canvasSingle, H, W, fSingle);
+  let errSingle = 0;
+  for (let i = 0; i < rgb.length; i++) errSingle += Math.abs(rgb[i] - canvasSingle[i]);
+
+  return errSplit < 0.88 * errSingle ? fills : [fSingle];
 }
 
 function rasterizeHorizonFillInplace(canvas, H, W, stroke) {
@@ -498,13 +534,17 @@ function precomputeStrokes(N, M, H, W, pts, rSeg, alphas, softness, sp, tileStro
 
   for (let i = 0; i < N; i++) {
     const soft = softness[i];
-    const spread = 1.0 + 1.15 * soft;
-    const sharp = 12.0 * (1.0 - 0.85 * soft);
-    const centerOp = 1.0 - 0.45 * soft;
+    const hw2 = 0.16 * 0.16 + 1.44 * soft * soft;
+    const hw = Math.sqrt(hw2);
+    const r0 = 1.0 - 0.11 * soft;
+    const sharp = 2.6 / hw;
+    const dsharpDsoft = -sharp * (1.44 * soft) / hw2;
+    const centerOp = 1.0 - 0.55 * soft;
     const effAlpha = alphas[i] * centerOp;
     const s = sp[i];
-    s.spread = spread;
+    s.r0 = r0;
     s.sharp = sharp;
+    s.dsharpDsoft = dsharpDsoft;
     s.centerOp = centerOp;
     s.effAlpha = effAlpha;
 
@@ -519,7 +559,7 @@ function precomputeStrokes(N, M, H, W, pts, rSeg, alphas, softness, sp, tileStro
       const aby = by - ay;
       const ab2Raw = abx * abx + aby * aby;
       const ab2 = ab2Raw > 1e-5 ? ab2Raw : 1e-5;
-      const rsRaw = rSeg[i * M + m] * spread;
+      const rsRaw = rSeg[i * M + m];
       const rs = rsRaw > 0.14 ? rsRaw : 0.14;
 
       s.ax[m] = ax;
@@ -542,7 +582,7 @@ function precomputeStrokes(N, M, H, W, pts, rSeg, alphas, softness, sp, tileStro
       if (rs > maxRs) maxRs = rs;
     }
 
-    const pad = maxRs * (1.0 + 10.0 / Math.max(sharp, 0.5));
+    const pad = maxRs * (r0 + 10.0 / Math.max(sharp, 0.5));
     const ix0 = Math.floor((minX - pad - 0.5) * invDx);
     const ix1 = Math.ceil((maxX + pad - 0.5) * invDx);
     const iy0 = Math.floor((minY - pad - 0.5) * invDy);
@@ -618,7 +658,7 @@ function renderStrokesForward(N, M, H, W, pts, rSeg, colors, alphas, softness, b
               const nd = Math.sqrt(dx * dx + dy * dy) * invRsA[m];
               if (nd < minNd) minNd = nd;
             }
-            const z = s.sharp * (1.0 - minNd);
+            const z = s.sharp * (s.r0 - minNd);
             if (z < -10.5) continue;
             const cov = 1.0 / (1.0 + Math.exp(-z));
             const ak = s.effAlpha * cov;
@@ -722,7 +762,7 @@ function renderStrokesBackward(
                 bestDx = dx; bestDy = dy; bestDist = dist; bestT = t; bestTRaw = tRaw;
               }
             }
-            const z = s.sharp * (1.0 - minNd);
+            const z = s.sharp * (s.r0 - minNd);
             if (z < -10.5) continue;
             const cov = 1.0 / (1.0 + Math.exp(-z));
             const ak = s.effAlpha * cov;
@@ -767,11 +807,11 @@ function renderStrokesBackward(
             gr *= oma; gg *= oma; gb *= oma;
 
             gradAlphas[si] += dL_dak * s.centerOp * cov;
-            let dL_dsoft = dL_dak * alphas[si] * -0.45 * cov;
+            let dL_dsoft = dL_dak * alphas[si] * -0.55 * cov;
 
             const dL_dcov = dL_dak * s.effAlpha;
             const dL_dz = dL_dcov * cov * (1.0 - cov);
-            dL_dsoft += dL_dz * -10.2 * (1.0 - minNd);
+            dL_dsoft += dL_dz * (s.dsharpDsoft * (s.r0 - minNd) + s.sharp * -0.11);
 
             const dL_dminNd = dL_dz * -s.sharp;
             const m = hBm[k];
@@ -779,8 +819,7 @@ function renderStrokesBackward(
 
             if (s.rsRaw[m] > 0.14) {
               const dL_drs = dL_dminNd * (-minNd * invRs);
-              gradRSeg[si * M + m] += dL_drs * s.spread;
-              dL_dsoft += dL_drs * rSeg[si * M + m] * 1.15;
+              gradRSeg[si * M + m] += dL_drs;
             }
             gradSoftness[si] += dL_dsoft;
 
@@ -1029,7 +1068,11 @@ function initStageStrokes(target, base, H, W, nStrokes, stageName, seed, weightM
 
     wLogit[s * 4] = wl[0]; wLogit[s * 4 + 1] = wl[1]; wLogit[s * 4 + 2] = wl[2]; wLogit[s * 4 + 3] = wl[3];
     alphaLogit[s] = logit(clamp(al, 0.05, 0.97));
-    if (softLogit) softLogit[s] = logit(clamp(sf, 0.03, 0.97));
+    if (softLogit) {
+      const sCap = SOFT_MAX[stageName];
+      const sfInit = stageName === "fine" ? (s < edgeCutoff ? 0.04 : 0.20) : sf;
+      softLogit[s] = logit(clamp(sfInit / sCap, 0.04, 0.95));
+    }
     if (pressLogit) pressLogit[s] = logit(clamp(pr, 0.10, 0.95));
 
     const y0 = Math.max(0, yi - rWin), y1 = Math.min(H, yi + rWin + 1);
@@ -1045,9 +1088,39 @@ function initStageStrokes(target, base, H, W, nStrokes, stageName, seed, weightM
   return { ctrl, colLogit, wLogit, alphaLogit, softLogit, pressLogit };
 }
 
-function optimizeStage(target, base, H, W, nStrokes, steps, stageName, layerIdx, seed, weightMap) {
+function computeArcTaperSeg(pts, N, S, M, usePressure, taperSeg) {
+  if (usePressure) {
+    taperSeg.fill(1.0);
+    return;
+  }
+  const dists = new Float32Array(S);
+  const rFactor = new Float32Array(S);
+  for (let s = 0; s < N; s++) {
+    const pBase = s * S * 2;
+    dists[0] = 0;
+    let total = 0;
+    for (let i = 0; i < M; i++) {
+      const dx = pts[pBase + (i + 1) * 2] - pts[pBase + i * 2];
+      const dy = pts[pBase + (i + 1) * 2 + 1] - pts[pBase + i * 2 + 1];
+      total += Math.hypot(dx, dy);
+      dists[i + 1] = total;
+    }
+    const denom = Math.max(Math.min(8.0, total / 3.0), 1e-4);
+    for (let i = 0; i < S; i++) {
+      const edge = Math.min(dists[i], total - dists[i]);
+      const tap = 0.3 + 0.7 * clamp(edge / denom, 0.0, 1.0);
+      rFactor[i] = 0.2 + 0.8 * tap;
+    }
+    for (let m = 0; m < M; m++) {
+      taperSeg[s * M + m] = 0.5 * (rFactor[m] + rFactor[m + 1]);
+    }
+  }
+}
+
+function optimizeStage(target, base, H, W, nStrokes, steps, stageName, layerIdx, seed, weightMap, chromaCap = 1.0) {
   if (nStrokes <= 0 || steps <= 0) return { strokes: [], canvas: base };
   const S = 10, M = 9;
+  const sCap = SOFT_MAX[stageName];
   const init = initStageStrokes(target, base, H, W, nStrokes, stageName, seed, weightMap);
   const lrC = { broad: 1.2, mid: 0.9, fine: 0.65, micro: 0.4 }[stageName];
 
@@ -1066,15 +1139,8 @@ function optimizeStage(target, base, H, W, nStrokes, steps, stageName, layerIdx,
   }[stageName];
   const wTable = [0.5, 1.5, 3.5, 10.0];
 
-  // Taper profile for non-micro strokes
   const usePressure = stageName === "micro";
-  const taperSeg = new Float32Array(M);
-  for (let m = 0; m < M; m++) {
-    const t0 = m / (S - 1), t1 = (m + 1) / (S - 1);
-    const tap0 = usePressure ? 1.0 : 0.3 + 0.7 * clamp(Math.min(t0, 1 - t0) / 0.25, 0, 1);
-    const tap1 = usePressure ? 1.0 : 0.3 + 0.7 * clamp(Math.min(t1, 1 - t1) / 0.25, 0, 1);
-    taperSeg[m] = 0.5 * (tap0 + tap1);
-  }
+  const taperSeg = new Float32Array(nStrokes * M);
 
   // Precompute pooled target & Sobel target gradients
   const H4 = (H / 4) | 0, W4 = (W / 4) | 0;
@@ -1084,7 +1150,7 @@ function optimizeStage(target, base, H, W, nStrokes, steps, stageName, layerIdx,
 
   const useEdgeLoss = stageName === "fine" || stageName === "micro";
   const H2 = (H / 2) | 0, W2 = (W / 2) | 0;
-  let tgx1, tgy1, pgx1, pgy1, tHalf, pHalf, tgx2, tgy2, pgx2, pgy2, gradHalf;
+  let tgx1, tgy1, pgx1, pgy1, tHalf, pHalf, tgx2, tgy2, pgx2, pgy2, gradHalf, edgeMagFine;
   if (useEdgeLoss) {
     tgx1 = new Float32Array(H * W * 3); tgy1 = new Float32Array(H * W * 3);
     pgx1 = new Float32Array(H * W * 3); pgy1 = new Float32Array(H * W * 3);
@@ -1095,6 +1161,22 @@ function optimizeStage(target, base, H, W, nStrokes, steps, stageName, layerIdx,
     pgx2 = new Float32Array(H2 * W2 * 3); pgy2 = new Float32Array(H2 * W2 * 3);
     sobelRGB(tHalf, H2, W2, tgx2, tgy2);
     gradHalf = new Float32Array(H2 * W2 * 3);
+    if (stageName === "fine") {
+      edgeMagFine = new Float32Array(H * W);
+      let emMax = 1e-4;
+      for (let i = 0; i < H * W; i++) {
+        const o = i * 3;
+        const m = (
+          Math.hypot(tgx1[o], tgy1[o]) +
+          Math.hypot(tgx1[o + 1], tgy1[o + 1]) +
+          Math.hypot(tgx1[o + 2], tgy1[o + 2])
+        ) / 3.0;
+        edgeMagFine[i] = m;
+        if (m > emMax) emMax = m;
+      }
+      const invEm = 1.0 / emMax;
+      for (let i = 0; i < H * W; i++) edgeMagFine[i] *= invEm;
+    }
   }
 
   // Reusable working buffers
@@ -1102,7 +1184,9 @@ function optimizeStage(target, base, H, W, nStrokes, steps, stageName, layerIdx,
   const pts = new Float32Array(nStrokes * S * 2);
   const wmArr = new Float32Array(nStrokes * 3);
   const wnArr = new Float32Array(nStrokes * 3);
+  const colsRaw = new Float32Array(nStrokes * 3);
   const cols = new Float32Array(nStrokes * 3);
+  const colScale = new Float32Array(nStrokes);
   const alps = new Float32Array(nStrokes);
   const softs = new Float32Array(nStrokes);
   const rads = new Float32Array(nStrokes);
@@ -1121,7 +1205,7 @@ function optimizeStage(target, base, H, W, nStrokes, steps, stageName, layerIdx,
   const nTilesY = Math.ceil(H / TILE_SZ);
   const tileStrokes = Array.from({ length: nTilesX * nTilesY }, () => []);
   const sp = Array.from({ length: nStrokes }, () => ({
-    spread: 1, sharp: 12, centerOp: 1, effAlpha: 1,
+    r0: 1, sharp: 16, dsharpDsoft: 0, centerOp: 1, effAlpha: 1,
     ix0: 0, ix1: 0, iy0: 0, iy1: 0,
     ax: new Float32Array(M), ay: new Float32Array(M),
     abx: new Float32Array(M), aby: new Float32Array(M),
@@ -1130,17 +1214,43 @@ function optimizeStage(target, base, H, W, nStrokes, steps, stageName, layerIdx,
   }));
 
   const coarseW = useEdgeLoss ? 0.12 : 0.25;
-  const edgeW = stageName === "micro" ? 0.6 : 0.4;
+  const edgeW = stageName === "micro" ? 0.6 : 0.45;
+  const foldW = useEdgeLoss ? 0.006 : 0.008;
+  const clampChroma = chromaCap < 0.20;
   const invPix3 = 1.0 / (H * W * 3);
   const invPool3 = coarseW / (16.0 * H4 * W4 * 3);
 
   for (let step = 0; step < steps; step++) {
     // 1. Parameter transforms
     for (let i = 0; i < nStrokes * 8; i++) cPts[i] = clamp(pCtrl.data[i], 0.5, 99.5);
-    for (let i = 0; i < nStrokes * 3; i++) cols[i] = sigmoid(pCol.data[i]);
     for (let i = 0; i < nStrokes; i++) {
+      const o = i * 3;
+      const r = sigmoid(pCol.data[o]);
+      const g = sigmoid(pCol.data[o + 1]);
+      const b = sigmoid(pCol.data[o + 2]);
+      colsRaw[o] = r; colsRaw[o + 1] = g; colsRaw[o + 2] = b;
+      if (clampChroma) {
+        const mx = Math.max(r, g, b);
+        const mn = Math.min(r, g, b);
+        const ch = mx - mn;
+        if (ch > chromaCap && ch > 1e-6) {
+          const sc = chromaCap / ch;
+          const lum = (r + g + b) / 3.0;
+          cols[o] = clamp(lum + (r - lum) * sc, 0, 1);
+          cols[o + 1] = clamp(lum + (g - lum) * sc, 0, 1);
+          cols[o + 2] = clamp(lum + (b - lum) * sc, 0, 1);
+          colScale[i] = sc;
+        } else {
+          cols[o] = r; cols[o + 1] = g; cols[o + 2] = b;
+          colScale[i] = 1.0;
+        }
+      } else {
+        cols[o] = r; cols[o + 1] = g; cols[o + 2] = b;
+        colScale[i] = 1.0;
+      }
+
       alps[i] = sigmoid(pAlp.data[i]);
-      softs[i] = pSoft ? sigmoid(pSoft.data[i]) : 0.0;
+      softs[i] = pSoft ? sCap * sigmoid(pSoft.data[i]) : 0.0;
       if (usePressure) {
         const pv = 0.08 + 0.85 * sigmoid(pPress.data[i]);
         rads[i] = 0.5 * (0.2 + 0.8 * pv);
@@ -1159,11 +1269,15 @@ function optimizeStage(target, base, H, W, nStrokes, steps, stageName, layerIdx,
         for (let k = 0; k < 4; k++) probs[i * 4 + k] /= esum;
         rads[i] = wTable[argm]; // STE forward uses hard argmax
       }
-      for (let m = 0; m < M; m++) rSeg[i * M + m] = rads[i] * taperSeg[m];
     }
 
-    // 2. Catmull-Rom + Differentiable Rasterizer Forward
+    // 2. Catmull-Rom + Arc-length Taper + Differentiable Rasterizer Forward
     catmullRomForward(cPts, nStrokes, pts, wmArr, wnArr);
+    computeArcTaperSeg(pts, nStrokes, S, M, usePressure, taperSeg);
+    for (let i = 0; i < nStrokes; i++) {
+      const ri = rads[i];
+      for (let m = 0; m < M; m++) rSeg[i * M + m] = ri * taperSeg[i * M + m];
+    }
     renderStrokesForward(nStrokes, M, H, W, pts, rSeg, cols, alps, softs, base, pred, sp, tileStrokes, nTilesX, nTilesY);
 
     // 3. Loss gradients w.r.t. pred -> gradCanvas
@@ -1229,6 +1343,7 @@ function optimizeStage(target, base, H, W, nStrokes, steps, stageName, layerIdx,
 
     // Curvature regularization: 1e-4 * mean((p2 - 2*p1 + p0)^2)
     const curvScale = (2.0 * 1e-4) / (nStrokes * 4);
+    const foldScale = (2.0 * foldW) / nStrokes;
     for (let s = 0; s < nStrokes; s++) {
       const co = s * 8;
       for (let k = 0; k < 2; k++) {
@@ -1241,6 +1356,27 @@ function optimizeStage(target, base, H, W, nStrokes, steps, stageName, layerIdx,
           pCtrl.grad[i2] += g;
         }
       }
+      // Anti-foldback penalty: foldW * (mean(relu(-cos01)^2) + mean(relu(-cos12)^2))
+      for (let k = 0; k < 2; k++) {
+        const i0 = co + k * 2, i1 = co + (k + 1) * 2, i2 = co + (k + 2) * 2;
+        const ax = cPts[i1] - cPts[i0], ay = cPts[i1 + 1] - cPts[i0 + 1];
+        const bx = cPts[i2] - cPts[i1], by = cPts[i2 + 1] - cPts[i1 + 1];
+        const na = Math.max(Math.hypot(ax, ay), 1e-3);
+        const nb = Math.max(Math.hypot(bx, by), 1e-3);
+        const uax = ax / na, uay = ay / na;
+        const ubx = bx / nb, uby = by / nb;
+        const cos = uax * ubx + uay * uby;
+        if (cos < 0) {
+          const gCos = foldScale * cos; // negative
+          const gax = gCos * (ubx - cos * uax) / na;
+          const gay = gCos * (uby - cos * uay) / na;
+          const gbx = gCos * (uax - cos * ubx) / nb;
+          const gby = gCos * (uay - cos * uby) / nb;
+          pCtrl.grad[i0] -= gax; pCtrl.grad[i0 + 1] -= gay;
+          pCtrl.grad[i1] += gax - gbx; pCtrl.grad[i1 + 1] += gay - gby;
+          pCtrl.grad[i2] += gbx; pCtrl.grad[i2 + 1] += gby;
+        }
+      }
     }
     // Zero grad where ctrl was clamped
     for (let i = 0; i < nStrokes * 8; i++) {
@@ -1249,16 +1385,42 @@ function optimizeStage(target, base, H, W, nStrokes, steps, stageName, layerIdx,
       }
     }
 
-    // Chain rule through sigmoids / STE softmax
-    for (let i = 0; i < nStrokes * 3; i++) {
-      pCol.grad[i] = gradColors[i] * cols[i] * (1.0 - cols[i]);
+    // Edge-adaptive fine softness regularization: keep edge strokes crisp, shading strokes soft
+    if (stageName === "fine" && edgeMagFine) {
+      const fineSoftScale = 0.025 / nStrokes;
+      for (let i = 0; i < nStrokes; i++) {
+        const co = i * 8;
+        const mx = 0.25 * (cPts[co] + cPts[co + 2] + cPts[co + 4] + cPts[co + 6]);
+        const my = 0.25 * (cPts[co + 1] + cPts[co + 3] + cPts[co + 5] + cPts[co + 7]);
+        const ix = clamp(Math.floor((mx * (W - 1)) / 99.5), 0, W - 1);
+        const iy = clamp(Math.floor((my * (H - 1)) / 99.5), 0, H - 1);
+        gradSofts[i] += fineSoftScale * edgeMagFine[iy * W + ix];
+      }
     }
+
+    // Chain rule through sigmoids / chroma clamp / STE softmax
     for (let i = 0; i < nStrokes; i++) {
+      const o = i * 3;
+      let g0 = gradColors[o], g1 = gradColors[o + 1], g2 = gradColors[o + 2];
+      const sc = colScale[i];
+      if (sc < 1.0) {
+        const gMean = (g0 + g1 + g2) / 3.0;
+        g0 = gMean + (g0 - gMean) * sc;
+        g1 = gMean + (g1 - gMean) * sc;
+        g2 = gMean + (g2 - gMean) * sc;
+      }
+      pCol.grad[o] = g0 * colsRaw[o] * (1.0 - colsRaw[o]);
+      pCol.grad[o + 1] = g1 * colsRaw[o + 1] * (1.0 - colsRaw[o + 1]);
+      pCol.grad[o + 2] = g2 * colsRaw[o + 2] * (1.0 - colsRaw[o + 2]);
+
       pAlp.grad[i] = gradAlphas[i] * alps[i] * (1.0 - alps[i]);
-      if (pSoft) pSoft.grad[i] = gradSofts[i] * softs[i] * (1.0 - softs[i]);
+      if (pSoft) {
+        const sigS = softs[i] / sCap;
+        pSoft.grad[i] = gradSofts[i] * sCap * sigS * (1.0 - sigS);
+      }
 
       let dL_drad = 0;
-      for (let m = 0; m < M; m++) dL_drad += gradRSeg[i * M + m] * taperSeg[m];
+      for (let m = 0; m < M; m++) dL_drad += gradRSeg[i * M + m] * taperSeg[i * M + m];
 
       if (usePressure) {
         const spv = sigmoid(pPress.data[i]);
@@ -1284,10 +1446,28 @@ function optimizeStage(target, base, H, W, nStrokes, steps, stageName, layerIdx,
   // Final forward pass & export strokes
   const wIdxOut = new Int32Array(nStrokes);
   for (let i = 0; i < nStrokes * 8; i++) cPts[i] = clamp(pCtrl.data[i], 0.5, 99.5);
-  for (let i = 0; i < nStrokes * 3; i++) cols[i] = sigmoid(pCol.data[i]);
   for (let i = 0; i < nStrokes; i++) {
+    const o = i * 3;
+    const r = sigmoid(pCol.data[o]);
+    const g = sigmoid(pCol.data[o + 1]);
+    const b = sigmoid(pCol.data[o + 2]);
+    if (clampChroma) {
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b), ch = mx - mn;
+      if (ch > chromaCap && ch > 1e-6) {
+        const sc = chromaCap / ch;
+        const lum = (r + g + b) / 3.0;
+        cols[o] = clamp(lum + (r - lum) * sc, 0, 1);
+        cols[o + 1] = clamp(lum + (g - lum) * sc, 0, 1);
+        cols[o + 2] = clamp(lum + (b - lum) * sc, 0, 1);
+      } else {
+        cols[o] = r; cols[o + 1] = g; cols[o + 2] = b;
+      }
+    } else {
+      cols[o] = r; cols[o + 1] = g; cols[o + 2] = b;
+    }
+
     alps[i] = sigmoid(pAlp.data[i]);
-    softs[i] = pSoft ? sigmoid(pSoft.data[i]) : 0.0;
+    softs[i] = pSoft ? sCap * sigmoid(pSoft.data[i]) : 0.0;
     if (usePressure) {
       const pv = 0.08 + 0.85 * sigmoid(pPress.data[i]);
       rads[i] = 0.5 * (0.2 + 0.8 * pv);
@@ -1301,9 +1481,13 @@ function optimizeStage(target, base, H, W, nStrokes, steps, stageName, layerIdx,
       wIdxOut[i] = argm;
       rads[i] = wTable[argm];
     }
-    for (let m = 0; m < M; m++) rSeg[i * M + m] = rads[i] * taperSeg[m];
   }
   catmullRomForward(cPts, nStrokes, pts, wmArr, wnArr);
+  computeArcTaperSeg(pts, nStrokes, S, M, usePressure, taperSeg);
+  for (let i = 0; i < nStrokes; i++) {
+    const ri = rads[i];
+    for (let m = 0; m < M; m++) rSeg[i * M + m] = ri * taperSeg[i * M + m];
+  }
   renderStrokesForward(nStrokes, M, H, W, pts, rSeg, cols, alps, softs, base, pred, sp, tileStrokes, nTilesX, nTilesY);
   for (let i = 0; i < pred.length; i++) pred[i] = clamp(pred[i], 0, 1);
 
@@ -1371,6 +1555,14 @@ export function vectorizeImageDiff(rgbFloat, H, W, opts = {}) {
   const target192 = resizeAreaRGB(rgbFloat, H, W, 192, 192);
   const targetMicro = resizeAreaRGB(rgbFloat, H, W, mRes, mRes);
 
+  const tgtChroma = new Float32Array(mRes * mRes);
+  for (let i = 0; i < mRes * mRes; i++) {
+    const o = i * 3;
+    tgtChroma[i] = Math.max(targetMicro[o], targetMicro[o + 1], targetMicro[o + 2]) -
+      Math.min(targetMicro[o], targetMicro[o + 1], targetMicro[o + 2]);
+  }
+  const chromaCap = quantileOf(tgtChroma, 0.995) * 1.10;
+
   const depth128 = computePseudoDepth(target128, 128, 128);
   const focal128 = computeFocalWeight(target128, 128, 128, Math.max(0, cfg.focalBoost - 0.4));
   const focal192 = computeFocalWeight(target192, 192, 192, cfg.focalBoost + 0.2);
@@ -1395,7 +1587,7 @@ export function vectorizeImageDiff(rgbFloat, H, W, opts = {}) {
 
   const allStrokes = [];
 
-  // Layer 0: Horizon gradient split
+  // Layer 0: Adaptive horizon/gradient base
   const l0 = fitLayer0Background(target128, depth128, 128, 128);
   for (const f of l0) {
     allStrokes.push(f);
@@ -1405,14 +1597,14 @@ export function vectorizeImageDiff(rgbFloat, H, W, opts = {}) {
 
   // Stage 1: Broad soft washes @ 128
   if (onProgress) onProgress("Stage 1/4: Optimizing broad soft washes...");
-  const r1 = optimizeStage(target128, cur128, 128, 128, cfg.nBroad, cfg.broadSteps, "broad", 0, cfg.seed + 10, focal128);
+  const r1 = optimizeStage(target128, cur128, 128, 128, cfg.nBroad, cfg.broadSteps, "broad", 0, cfg.seed + 10, focal128, chromaCap);
   cur128 = r1.canvas;
   allStrokes.push(...r1.strokes);
   if (onStrokes && r1.strokes.length) onStrokes(r1.strokes, "Stage 1/4: Broad soft washes");
 
   // Stage 2: Mid soft-blended brushwork @ 128
   if (onProgress) onProgress("Stage 2/4: Optimizing mid glazed brushwork...");
-  const r2 = optimizeStage(target128, cur128, 128, 128, cfg.nMid, cfg.midSteps, "mid", 1, cfg.seed + 20, focal128);
+  const r2 = optimizeStage(target128, cur128, 128, 128, cfg.nMid, cfg.midSteps, "mid", 1, cfg.seed + 20, focal128, chromaCap);
   cur128 = r2.canvas;
   allStrokes.push(...r2.strokes);
   if (onStrokes && r2.strokes.length) onStrokes(r2.strokes, "Stage 2/4: Mid glazed brushwork");
@@ -1420,7 +1612,7 @@ export function vectorizeImageDiff(rgbFloat, H, W, opts = {}) {
   // Stage 3: Fine feathered brushwork @ 192
   if (onProgress) onProgress("Stage 3/4: Optimizing fine feathered brushwork...");
   let cur192 = resizeBilinearRGB(cur128, 128, 128, 192, 192);
-  const r3 = optimizeStage(target192, cur192, 192, 192, cfg.nFine, cfg.fineSteps, "fine", 2, cfg.seed + 30, focal192);
+  const r3 = optimizeStage(target192, cur192, 192, 192, cfg.nFine, cfg.fineSteps, "fine", 2, cfg.seed + 30, focal192, chromaCap);
   cur192 = r3.canvas;
   allStrokes.push(...r3.strokes);
   if (onStrokes && r3.strokes.length) onStrokes(r3.strokes, "Stage 3/4: Fine feathered brushwork");
@@ -1428,7 +1620,7 @@ export function vectorizeImageDiff(rgbFloat, H, W, opts = {}) {
   // Stage 4: Micro tiny-dab focal liner @ mRes
   if (onProgress) onProgress("Stage 4/4: Optimizing micro focal liner...");
   let curMicro = resizeBilinearRGB(cur192, 192, 192, mRes, mRes);
-  const r4 = optimizeStage(targetMicro, curMicro, mRes, mRes, cfg.nMicro, cfg.microSteps, "micro", 2, cfg.seed + 40, focalMicro);
+  const r4 = optimizeStage(targetMicro, curMicro, mRes, mRes, cfg.nMicro, cfg.microSteps, "micro", 2, cfg.seed + 40, focalMicro, chromaCap);
   curMicro = r4.canvas;
   allStrokes.push(...r4.strokes);
   if (onStrokes && r4.strokes.length) onStrokes(r4.strokes, "Stage 4/4: Micro focal liner");

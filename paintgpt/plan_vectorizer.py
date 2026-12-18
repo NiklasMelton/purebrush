@@ -221,7 +221,32 @@ def fit_layer0_background(target_np: np.ndarray, depth_np: np.ndarray) -> List[d
         if np.linalg.norm(c_top - c_bot) > 0.035:
             f["gradient"] = {"to": rgb_to_hex(c_bot), "dir": "down"}
         fills.append(f)
-    return fills
+
+    # Portrait-safe check: only keep a sharp 2-rect horizon split if it clearly beats
+    # a single smooth vertical gradient in 2D L1 error (avoids cutting across portraits).
+    canvas_split = np.zeros_like(target_np)
+    for f in fills:
+        rasterize_stroke_inplace(canvas_split, f)
+    err_split = float(np.abs(target_np - canvas_split).mean())
+
+    bw = max(4, H // 8)
+    s_top = np.median(target_np[:bw].reshape(-1, 3), axis=0)
+    s_bot = np.median(target_np[-bw:].reshape(-1, 3), axis=0)
+    f_single = {
+        "brush": "fill",
+        "color": rgb_to_hex(s_top),
+        "points": [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]],
+        "layer": 0,
+    }
+    if np.linalg.norm(s_top - s_bot) > 0.035:
+        f_single["gradient"] = {"to": rgb_to_hex(s_bot), "dir": "down"}
+    canvas_single = np.zeros_like(target_np)
+    rasterize_stroke_inplace(canvas_single, f_single)
+    err_single = float(np.abs(target_np - canvas_single).mean())
+
+    if err_split < 0.88 * err_single:
+        return fills
+    return [f_single]
 
 
 def fit_best_gradient(m: np.ndarray, target_np: np.ndarray) -> Tuple[str, Optional[dict]]:

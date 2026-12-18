@@ -14,8 +14,9 @@ namespace {
 constexpr int TILE_SZ = 16;
 
 struct StrokePrecomp {
-    float spread;
+    float r0;
     float sharp;
+    float dsharp_dsoft;
     float center_op;
     float eff_alpha;
     int ix0, ix1, iy0, iy1;
@@ -41,9 +42,12 @@ static inline void precompute_strokes(
     for (int i = 0; i < N; ++i) {
         StrokePrecomp& s = sp[i];
         const float soft = softness[i];
-        s.spread = 1.0f + 1.15f * soft;
-        s.sharp = 12.0f * (1.0f - 0.85f * soft);
-        s.center_op = 1.0f - 0.45f * soft;
+        const float hw2 = 0.16f * 0.16f + (1.2f * soft) * (1.2f * soft);
+        const float hw = std::sqrt(hw2);
+        s.r0 = 1.0f - 0.11f * soft;
+        s.sharp = 2.6f / hw;
+        s.dsharp_dsoft = -s.sharp * (1.44f * soft) / hw2;
+        s.center_op = 1.0f - 0.55f * soft;
         s.eff_alpha = alphas[i] * s.center_op;
 
         float min_x = 1e9f, max_x = -1e9f;
@@ -61,7 +65,7 @@ static inline void precompute_strokes(
             const float ab2_raw = abx * abx + aby * aby;
             const float ab2 = (ab2_raw > 1e-5f) ? ab2_raw : 1e-5f;
 
-            const float rs_raw = r_seg[i * M + m] * s.spread;
+            const float rs_raw = r_seg[i * M + m];
             const float rs = (rs_raw > 0.14f) ? rs_raw : 0.14f;
 
             s.ax[m] = ax;
@@ -86,7 +90,7 @@ static inline void precompute_strokes(
         }
 
         // sigmoid(-10.0) = 4.5e-5 -> negligible outside pad
-        const float pad = max_rs * (1.0f + 10.0f / std::max(s.sharp, 0.5f));
+        const float pad = max_rs * (s.r0 + 10.0f / std::max(s.sharp, 0.5f));
         int ix0 = int(std::floor((min_x - pad - 0.5f) * inv_dx));
         int ix1 = int(std::ceil((max_x + pad - 0.5f) * inv_dx));
         int iy0 = int(std::floor((min_y - pad - 0.5f) * inv_dy));
@@ -191,7 +195,7 @@ void render_strokes_forward_cpu(
                             if (nd < min_nd) min_nd = nd;
                         }
 
-                        const float z = s.sharp * (1.0f - min_nd);
+                        const float z = s.sharp * (s.r0 - min_nd);
                         if (z < -10.5f) continue;
                         const float cov = 1.0f / (1.0f + std::exp(-z));
                         const float ak = s.eff_alpha * cov;
@@ -334,7 +338,7 @@ void render_strokes_backward_cpu(
                             }
                         }
 
-                        const float z = s.sharp * (1.0f - min_nd);
+                        const float z = s.sharp * (s.r0 - min_nd);
                         if (z < -10.5f) continue;
                         const float cov = 1.0f / (1.0f + std::exp(-z));
                         const float ak = s.eff_alpha * cov;
@@ -375,11 +379,11 @@ void render_strokes_backward_cpu(
                         gb *= oma;
 
                         tg.galp[si] += dL_dak * s.center_op * h.cov;
-                        float dL_dsoft = dL_dak * alphas[si] * (-0.45f) * h.cov;
+                        float dL_dsoft = dL_dak * alphas[si] * (-0.55f) * h.cov;
 
                         const float dL_dcov = dL_dak * s.eff_alpha;
                         const float dL_dz = dL_dcov * h.cov * (1.0f - h.cov);
-                        dL_dsoft += dL_dz * (-10.2f) * (1.0f - h.min_nd);
+                        dL_dsoft += dL_dz * (s.dsharp_dsoft * (s.r0 - h.min_nd) + s.sharp * (-0.11f));
 
                         const float dL_dmin_nd = dL_dz * (-s.sharp);
                         const int m = h.best_m;
@@ -387,8 +391,7 @@ void render_strokes_backward_cpu(
 
                         if (s.rs_raw[m] > 0.14f) {
                             const float dL_drs = dL_dmin_nd * (-h.min_nd * inv_rs);
-                            tg.gr[si * M + m] += dL_drs * s.spread;
-                            dL_dsoft += dL_drs * r_seg[si * M + m] * 1.15f;
+                            tg.gr[si * M + m] += dL_drs;
                         }
                         tg.gsoft[si] += dL_dsoft;
 
