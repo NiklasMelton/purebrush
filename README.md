@@ -19,14 +19,21 @@ Generated end-to-end (Stage 1 visual planner → Stage 2 pure-brushstroke vector
 
 Converted directly from public-domain / CC0 photographs using Stage 2 alone (`Ultra` detail preset @ 320px, zero neural weights, rendered natively via `renderer/drawing.js`):
 
-| Original Photo (Public Domain / CC0) | PureBrush Conversion |
+| Original Photo | PureBrush Conversion |
 | :---: | :---: |
 | <img src="assets/examples/i2p_pillars_orig.jpg" width="320" alt="Pillars of Creation original" /> | <img src="assets/examples/i2p_pillars.png" width="320" alt="Pillars of Creation brushstroke painting" /> |
-| **Pillars of Creation** — NASA / ESA / Hubble Heritage Team (2014, Public Domain) | 1,523 pure brushstrokes (`drawing.js` SVG) |
+| **Pillars of Creation** | 1,523 pure brushstrokes (`drawing.js` SVG) |
 | <img src="assets/examples/i2p_kingfisher_orig.jpg" width="320" alt="Common Kingfisher original" /> | <img src="assets/examples/i2p_kingfisher.png" width="320" alt="Common Kingfisher brushstroke painting" /> |
-| **Common Kingfisher** — Wikimedia Commons Featured Picture (CC0 1.0) | 1,472 pure brushstrokes (`drawing.js` SVG) |
+| **Common Kingfisher** | 1,472 pure brushstrokes (`drawing.js` SVG) |
 | <img src="assets/examples/i2p_rome_dusk_orig.jpg" width="320" alt="Sant'Angelo Bridge at dusk in Rome original" /> | <img src="assets/examples/i2p_rome_dusk.png" width="320" alt="Sant'Angelo Bridge at dusk in Rome brushstroke painting" /> |
-| **Sant'Angelo Bridge at Dusk, Rome** — Wikimedia Commons Featured Picture (CC0 1.0) | 1,542 pure brushstrokes (`drawing.js` SVG) |
+| **Sant'Angelo Bridge at Dusk, Rome** | 1,542 pure brushstrokes (`drawing.js` SVG) |
+
+<sub>
+Photo credits (Public Domain / CC0):
+<b>Pillars of Creation</b> — NASA / ESA / Hubble Heritage Team (2014, Public Domain);
+<b>Common Kingfisher</b> — Wikimedia Commons Featured Picture (CC0 1.0);
+<b>Sant'Angelo Bridge at Dusk, Rome</b> — Wikimedia Commons Featured Picture (CC0 1.0).
+</sub>
 
 ## Pipeline & Architecture
 
